@@ -324,6 +324,13 @@ jobs:
           print(bazel)
           PY
           )"
+          # locate_bazel returns a relative path (./build-input/...), but
+          # Make.py resolves the binary by joining it onto every clean-PATH
+          # entry, so a relative path can never resolve and generateProject
+          # fails with "Could not resolve ... to a valid executable file".
+          # Upstream passes an absolute path (locate_bazel(os.getcwd())).
+          BAZEL="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$BAZEL")"
+          [[ -x "$BAZEL" ]] || { echo "::error::Pinned Bazel binary is not executable: $BAZEL"; exit 1; }
           "$BAZEL" --version
           python3 -u build-system/Make/Make.py --bazel="$BAZEL" \
             --cacheDir=/Users/runner/telegram-bazel-cache \
@@ -352,6 +359,9 @@ jobs:
           print(bazel)
           PY
           )"
+          # Same relative-path trap as the generateProject step: Make.py can
+          # only resolve an absolute bazel path (see above).
+          BAZEL="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$BAZEL")"
           [[ -x "$BAZEL" ]] || { echo "::error::Pinned Bazel binary not found under build-input/"; exit 1; }
           python3 -u build-system/Make/Make.py --bazel="$BAZEL" \
             --cacheDir=/Users/runner/telegram-bazel-cache \
