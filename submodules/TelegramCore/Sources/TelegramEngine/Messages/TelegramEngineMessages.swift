@@ -8,10 +8,15 @@ internal import TelegramApi
 
 // MARK: Swiftgram — hidden chats (H1, Worker 8).
 // Conformance for the chat-list filter: a chat-list item belongs to the
-// peer it renders (`Item.peer` is EngineRenderedPeer, ChatList.swift:284).
-extension EngineChatList.Item: HiddenChatDialogRepresentable {
+// peer it renders. The protocol is nested inside `HiddenChatFilter`, so
+// its full name is `HiddenChatFilter.HiddenChatDialogRepresentable`.
+// The peer id comes from `item.renderedPeer.peerId`
+// (`EngineRenderedPeer`, ChatList.swift:152) — `Item` has no `peer`
+// member; the `peer` at ChatList.swift:284 belongs to the unrelated
+// `EngineChatList.GroupItem.Item` type.
+extension EngineChatList.Item: HiddenChatFilter.HiddenChatDialogRepresentable {
     public var hiddenChatPeerIdValue: Int64 {
-        return self.peer.peerId.toInt64()
+        return self.renderedPeer.peerId.toInt64()
     }
 }
 
@@ -676,8 +681,10 @@ public extension TelegramEngine {
                 let list = EngineChatList(view.0, accountPeerId: accountPeerId)
                 // EngineChatList.items is `public let` (ChatList.swift:383),
                 // so the list is REBUILT through its public init, not
-                // mutated in place. Item peer accessor: `item.peer` is
-                // EngineRenderedPeer (ChatList.swift:284).
+                // mutated in place. Item peer accessor: `item.renderedPeer`
+                // is EngineRenderedPeer (ChatList.swift:152); its `peerId`
+                // is the chat's PeerId (see the conformance at the top of
+                // this file).
                 return EngineChatList(
                     items: HiddenChatFilter.filteredDialogs(list.items, hidden: hiddenStore.hiddenPeerIdSet()),
                     groupItems: list.groupItems,
