@@ -401,11 +401,11 @@ jobs:
       # Skipped without a Team ID; the IPA from the previous step is still
       # uploaded, and AltStore/SideStore re-signing replaces these entitlements.
       - name: Embed sideload entitlements (only with a real Team ID)
-        if: ${{ secrets.APPLE_TEAM_ID != '' }}
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
+          if [ -z "${APPLE_TEAM_ID:-}" ]; then echo "No Team ID secret — skipping entitlements."; exit 0; fi
           python3 - <<'PY'
           import plistlib, subprocess, sys, tempfile, zipfile
           from pathlib import Path
