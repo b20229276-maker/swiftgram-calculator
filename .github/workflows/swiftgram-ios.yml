@@ -243,9 +243,18 @@ jobs:
           }
           Path('artifacts/build-manifest.json').write_text(
               json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+          # Export BUILD_NUMBER for the later steps from inside this script.
+          # The previous one-liner (echo "BUILD_NUMBER=$(python3 -c '...')")
+          # silently wrote an empty value: the \" escapes reached Python as
+          # literal backslashes, python -c died with SyntaxError, and set -e
+          # does not abort on a failure inside a command substitution, so
+          # the step "succeeded" and Make.py later failed with
+          # "--buildNumber: invalid int value: ''".
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as env_file:
+              env_file.write(f'BUILD_NUMBER={number}\n')
           print('Build number:', number)
           PY
-          echo "BUILD_NUMBER=$(python3 -c 'import json; print(json.load(open(\"artifacts/build-manifest.json\"))[\"build_number\"])')" >> "$GITHUB_ENV"
+          grep -q "^BUILD_NUMBER=[0-9][0-9]*$" "$GITHUB_ENV" || { echo '::error::BUILD_NUMBER was not exported to GITHUB_ENV'; exit 1; }
 
       - name: Patch rules_apple profile guard (unsigned CI)
         run: |
@@ -300,6 +309,7 @@ jobs:
           AYUGRAM_BAZEL_CACHE: /Users/runner/telegram-bazel-cache
         run: |
           set -euo pipefail
+          [[ -n "${BUILD_NUMBER:-}" ]] || { echo '::error::BUILD_NUMBER is empty — the "Write build configuration" step did not export it'; exit 1; }
           # The repository downloads and checksums its own Bazel (versions.json
           # 9.2.0), not the runner's preinstalled 9.3.3.
           BAZEL="$(python3 - <<'PY'
@@ -329,6 +339,7 @@ jobs:
           CONFIGURATION: ${{ inputs.configuration }}
         run: |
           set -euo pipefail
+          [[ -n "${BUILD_NUMBER:-}" ]] || { echo '::error::BUILD_NUMBER is empty — the "Write build configuration" step did not export it'; exit 1; }
           BAZEL="$(python3 - <<'PY'
           import sys
           sys.path.insert(0, 'build-system/Make')
