@@ -377,7 +377,7 @@ public final class HiddenChatPasscodeManager: @unchecked Sendable {
         guard self.verifyLocked(currentCode, record: existing) == .success else {
             throw HiddenChatPasscodeError.wrongCurrentPasscode
         }
-        self.removeRecordLocked(store: store)
+        try self.removeRecordLocked(store: store)
     }
 
     /// Remove the passcode after the user authenticated moments ago in the
@@ -395,7 +395,7 @@ public final class HiddenChatPasscodeManager: @unchecked Sendable {
         guard self.cryptor.isUnlocked, now - self.lastAuthenticatedAt <= 60 else {
             throw HiddenChatPasscodeError.wrongCurrentPasscode
         }
-        self.removeRecordLocked(store: store)
+        try self.removeRecordLocked(store: store)
     }
 
     /// Shared removal body. Caller holds `lock` and has already authorised
