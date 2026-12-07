@@ -11,6 +11,7 @@ import SGAPIWebSettings
 import SGLogging
 import SGStrings
 import SGSimpleSettings
+import SGCalculatorGate
 //
 import UIKit
 import SwiftSignalKit
@@ -470,6 +471,17 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
         if sgDBResetIfNeeded(present: sgPresentRecovery, beforePresent: { self.window?.makeKeyAndVisible() }) {
             return true
         }
+        // MARK: Swiftgram - Calculator gate (SGCalculatorGate)
+        // The app launches as a working calculator; the real Telegram UI is
+        // hidden behind it (mainWindow.coveringView sits above the root
+        // controller) until the secret code is entered. Telegram keeps
+        // initialising underneath, exactly as in the Android APK where
+        // LaunchActivity stays logged in behind MainActivity. The gate is
+        // in-memory only: a killed app always starts gated again.
+        // Disable for debugging: launch with --sg-no-calculator-gate (DEBUG).
+        // Installed by sgInstallCalculatorGate(), which is also called from
+        // handleWillEnterForeground() as defence in depth (see there).
+        self.sgInstallCalculatorGate()
         NSLog("[SG.Launch] Starting crash collector")
         CrashReportCollector.shared.start()
         NSLog("[SG.Launch] Starting normal initialization")
@@ -1658,38 +1670,14 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
         self.resetBadge()
         
         if #available(iOS 9.1, *) {
-            self.quickActionsDisposable.set((self.context.get()
-            |> mapToSignal { context -> Signal<[ApplicationShortcutItem], NoError> in
-                if let context = context {
-                    let presentationData = context.context.sharedContext.currentPresentationData.with { $0 }
-                    
-                    return activeAccountsAndPeers(context: context.context)
-                    |> take(1)
-                    |> map { primaryAndAccounts -> (AccountContext, EnginePeer, Int32)? in
-                        return primaryAndAccounts.1.first
-                    }
-                    |> map { accountAndPeer -> String? in
-                        if let (_, peer, _) = accountAndPeer {
-                            return peer.displayTitle(strings: presentationData.strings, displayOrder: presentationData.nameDisplayOrder)
-                        } else {
-                            return nil
-                        }
-                    } |> mapToSignal { otherAccountName -> Signal<[ApplicationShortcutItem], NoError> in
-                        let presentationData = context.context.sharedContext.currentPresentationData.with { $0 }
-                        return .single(applicationShortcutItems(strings: presentationData.strings, otherAccountName: otherAccountName))
-                    }
-                } else {
-                    return .single([])
-                }
-            }
-            |> distinctUntilChanged
-            |> deliverOnMainQueue).start(next: { items in
-                if items.isEmpty {
-                    UIApplication.shared.shortcutItems = nil
-                } else {
-                    UIApplication.shared.shortcutItems = items.map({ $0.shortcutItem() })
-                }
-            }))
+            // SG: no Home Screen Quick Actions — a long-press on the app icon
+            // must not show chats, people, search, or any app-defined item.
+            // Only the iOS system items (Share / Edit Home Screen / Delete App)
+            // can appear, as they are provided by the system, not the app.
+            UIApplication.shared.shortcutItems = nil
+            // Also wipe any Siri-suggested send-message interactions donated
+            // by earlier versions, so no chat/person can surface outside.
+            deleteAllSendMessageIntents()
         }
         
         let _ = self.isInForegroundPromise.get().start(next: { value in
@@ -1774,9 +1762,8 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
             })
         }
         
-        if #available(iOS 12.0, *) {
-            UIApplication.shared.registerForRemoteNotifications()
-        }
+        // MARK: Swiftgram — notifications fully disabled: never register for remote notifications.
+        UIApplication.shared.unregisterForRemoteNotifications()
         
         let _ = self.urlSession(identifier: "\(baseAppBundleId).backroundSession")
         
@@ -2127,7 +2114,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
                     //UIApplication.shared.applicationIconBadgeNumber = 1
                 }
             }
-            UIApplication.shared.applicationIconBadgeNumber = Int(count)
+            UIApplication.shared.applicationIconBadgeNumber = 0 // MARK: Swiftgram — notifications fully disabled: badge is always 0.
         }))
     }
 
@@ -2205,7 +2192,50 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
         })
     }
 
+    // MARK: Swiftgram - Calculator gate (SGCalculatorGate)
+    // Installs the calculator gate as window.coveringView. Called from
+    // didFinishLaunching and, as defence in depth, from
+    // handleWillEnterForeground(): the gate and the stock passcode lock
+    // share the single coveringView slot, so if anything ever clears the
+    // slot while the app is still gated (e.g. AppLock's clear path), the
+    // gate is re-installed on foreground instead of leaving Telegram
+    // exposed without the code.
+    // The `coveringView == nil` guard is deliberate: it only fills an
+    // empty slot. If another view legitimately owns the slot (e.g. the
+    // AppLock lock snapshot, or the data-import splash at launch) it is
+    // left alone — Telegram is still hidden behind it, and replacing it
+    // could fight AppLock's presentation order. AppLock itself is also
+    // guarded (AppLock.swift) so it never replaces the gate.
+    private func sgInstallCalculatorGate() {
+        guard CalculatorGate.isEnabled, !CalculatorGate.isUnlockedThisLaunch,
+              let mainWindow = self.mainWindow,
+              mainWindow.coveringView == nil else { return }
+        let gate = CalculatorGateView(frame: CGRect(origin: .zero, size: mainWindow.bounds.size))
+        gate.onUnlock = { [weak self, weak gate] in
+            guard let self else { return }
+            // The reveal is just clearing `coveringView`; it can only
+            // fail if the window is gone, in which case the gate must
+            // stay up (and the flag must stay false) and the view shows
+            // Android's `openHidden()` failure text, "تعذّر الفتح".
+            // Note the ordering: the flag is set only once the reveal
+            // is known to succeed, so "unlocked" always implies "gate
+            // cleared". Unlike Android's `startActivity`, which can
+            // throw, there is no other failure mode here.
+            guard let mainWindow = self.mainWindow else {
+                gate?.showOpenFailed()
+                return
+            }
+            CalculatorGate.isUnlockedThisLaunch = true
+            gate?.resetAfterUnlock()
+            mainWindow.coveringView = nil
+        }
+        mainWindow.coveringView = gate
+    }
+
     func handleWillEnterForeground() {
+        // Re-install the calculator gate if the coveringView slot was
+        // cleared while gated (see sgInstallCalculatorGate()).
+        self.sgInstallCalculatorGate()
         if self.isActiveValue {
             self.isInForegroundValue = true
             self.isInForegroundPromise.set(true)
@@ -2283,7 +2313,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
     
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
         Logger.shared.log("App \(self.episodeId)", "register for notifications: didRegisterForRemoteNotificationsWithDeviceToken (deviceToken: \(hexString(deviceToken)))")
-        self.notificationTokenPromise.set(.single(deviceToken))
+        // MARK: Swiftgram — notifications fully disabled: the device token is never stored or sent to the server.
     }
     
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
@@ -2839,6 +2869,17 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
     }
     
     @discardableResult func handleUserActivity(_ userActivity: NSUserActivity) -> Bool {
+        // SG: no outside entry into a chat — a stale Siri-suggested intent
+        // (send-message / start-call for a specific person) or a stale
+        // Spotlight contact hit must never open a chat from outside the app.
+        if #available(iOS 10.0, *) {
+            if userActivity.interaction?.intent is SupportedStartCallIntent || userActivity.interaction?.intent is SupportedStartVideoCallIntent || userActivity.interaction?.intent is INSendMessageIntent {
+                return false
+            }
+        }
+        if userActivity.activityType == CSSearchableItemActionType {
+            return false
+        }
         if #available(iOS 10.0, *) {
             var startCallContacts: [INPerson]?
             var isVideo = false
@@ -3006,55 +3047,17 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
     }
     
     func handleShortcutItem(_ shortcutItem: UIApplicationShortcutItem, completionHandler: @escaping (Bool) -> Void) {
-        let _ = (self.sharedContextPromise.get()
-        |> take(1)
-        |> deliverOnMainQueue).start(next: { sharedContext in
-            let type = ApplicationShortcutItemType(rawValue: shortcutItem.type)
-            let immediately = type == .account
-            let proceed: () -> Void = {
-                let _ = (self.context.get()
-                |> take(1)
-                |> deliverOnMainQueue).start(next: { context in
-                    if let context = context {
-                        if let type = type {
-                            switch type {
-                                case .search:
-                                    context.openRootSearch()
-                                case .compose:
-                                    context.openRootCompose()
-                                case .camera:
-                                    context.openRootCamera()
-                                case .savedMessages:
-                                    self.openChatWhenReady(accountId: nil, peerId: context.context.account.peerId, threadId: nil, storyId: nil)
-                                case .account:
-                                    context.switchAccount()
-                                case .appIcon:
-                                    context.openAppIcon()
-                            }
-                        }
-                    }
-                })
-            }
-            if let appLockContext = sharedContext.sharedContext.appLockContext as? AppLockContextImpl, !immediately {
-                let _ = (appLockContext.isCurrentlyLocked
-                |> filter { !$0 }
-                |> take(1)
-                |> deliverOnMainQueue).start(next: { _ in
-                    proceed()
-                })
-            } else {
-                proceed()
-            }
-        })
+        // SG: no Home Screen Quick Actions — a shortcut item must never open
+        // a chat, search, or any in-app screen from outside. The app defines
+        // no shortcut items (see the launch setup above), so a stale item
+        // from an earlier version is refused here as well.
+        completionHandler(false)
     }
     
     private func openNotificationSettingsWhenReady() {
-        let _ = (self.authorizedContext()
-        |> take(1)
-        |> deliverOnMainQueue).start(next: { context in
-            context.openNotificationSettings()
-        })
+        // MARK: Swiftgram — notifications fully disabled: the notifications settings screen is never opened from a notification.
     }
+
     
     private func startCallWhenReady(accountId: AccountRecordId?, peerId: PeerId, isVideo: Bool) {
         let signal = self.sharedContextPromise.get()
@@ -3295,119 +3298,36 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
     }
     
     func requestNotificationTokenInvalidation() {
+        // MARK: Swiftgram — notifications fully disabled: unregister only, never re-register.
         UIApplication.shared.unregisterForRemoteNotifications()
-        DispatchQueue.main.asyncAfter(deadline: DispatchTime.now() + 1.0, execute: {
-            UIApplication.shared.registerForRemoteNotifications()
-        })
     }
     
     private func registerForNotifications(context: AccountContextImpl, authorize: Bool = true, completion: @escaping (Bool) -> Void = { _ in }) {
-        let presentationData = context.sharedContext.currentPresentationData.with { $0 }
-        let _ = (context.sharedContext.accountManager.transaction { transaction -> Bool in
-            let settings = transaction.getSharedData(ApplicationSpecificSharedDataKeys.inAppNotificationSettings)?.get(InAppNotificationSettings.self) ?? InAppNotificationSettings.defaultSettings
-            return settings.displayNameOnLockscreen
-        }
-        |> deliverOnMainQueue).start(next: { displayNames in
-            self.registerForNotifications(replyString: presentationData.strings.Notification_Reply, messagePlaceholderString: presentationData.strings.Conversation_InputTextPlaceholder, hiddenContentString: presentationData.strings.Watch_MessageView_Title, hiddenReactionContentString: presentationData.strings.Notification_LockScreenReactionPlaceholder, hiddenStoryContentString: presentationData.strings.Notification_LockScreenStoryPlaceholder, hiddenStoryReactionContentString: presentationData.strings.PUSH_REACT_STORY_HIDDEN, callUnlockVideoString: UIDevice.current.userInterfaceIdiom == .pad ? presentationData.strings.Call_UnlockToSeeVideoNotificationPad : presentationData.strings.Call_UnlockToSeeVideoNotification, includeNames: displayNames, authorize: authorize, completion: completion)
-        })
+        // MARK: Swiftgram — notifications fully disabled: never request authorization, never register for remote notifications.
+        Logger.shared.log("App \(self.episodeId)", "register for notifications: disabled, completing with false")
+        completion(false)
     }
 
+
     private func registerForNotifications(replyString: String, messagePlaceholderString: String, hiddenContentString: String, hiddenReactionContentString: String, hiddenStoryContentString: String, hiddenStoryReactionContentString: String, callUnlockVideoString: String, includeNames: Bool, authorize: Bool = true, completion: @escaping (Bool) -> Void = { _ in }) {
-        let notificationCenter = UNUserNotificationCenter.current()
-        Logger.shared.log("App \(self.episodeId)", "register for notifications: get settings (authorize: \(authorize))")
-        notificationCenter.getNotificationSettings(completionHandler: { settings in
-            Logger.shared.log("App \(self.episodeId)", "register for notifications: received settings: \(settings.authorizationStatus)")
-            
-            switch (settings.authorizationStatus, authorize) {
-                case (.authorized, _), (.notDetermined, true):
-                    var authorizationOptions: UNAuthorizationOptions = [.badge, .sound, .alert, .carPlay]
-                    if #available(iOS 12.0, *) {
-                        authorizationOptions.insert(.providesAppNotificationSettings)
-                    }
-                    Logger.shared.log("App \(self.episodeId)", "register for notifications: request authorization")
-                    notificationCenter.requestAuthorization(options: authorizationOptions, completionHandler: { result, _ in
-                        Logger.shared.log("App \(self.episodeId)", "register for notifications: received authorization: \(result)")
-                        completion(result)
-                        if result {
-                            Queue.mainQueue().async {
-                                let reply = UNTextInputNotificationAction(identifier: "reply", title: replyString, options: [], textInputButtonTitle: replyString, textInputPlaceholder: messagePlaceholderString)
-                                                                    
-                                let unknownMessageCategory: UNNotificationCategory
-                                let repliableMessageCategory: UNNotificationCategory
-                                let repliableMediaMessageCategory: UNNotificationCategory
-                                let groupRepliableMessageCategory: UNNotificationCategory
-                                let groupRepliableMediaMessageCategory: UNNotificationCategory
-                                let channelMessageCategory: UNNotificationCategory
-                                let reactionMessageCategory: UNNotificationCategory
-                                let storyCategory: UNNotificationCategory
-                                let storyReactionCategory: UNNotificationCategory
-                                
-                                var options: UNNotificationCategoryOptions = []
-                                if includeNames {
-                                    options.insert(.hiddenPreviewsShowTitle)
-                                }
-                                
-                                var carPlayOptions = options
-                                carPlayOptions.insert(.allowInCarPlay)
-                                
-                                unknownMessageCategory = UNNotificationCategory(identifier: "unknown", actions: [], intentIdentifiers: [], hiddenPreviewsBodyPlaceholder: hiddenContentString, options: options)
-                                repliableMessageCategory = UNNotificationCategory(identifier: "r", actions: [reply], intentIdentifiers: [INSearchForMessagesIntentIdentifier], hiddenPreviewsBodyPlaceholder: hiddenContentString, options: carPlayOptions)
-                                repliableMediaMessageCategory = UNNotificationCategory(identifier: "m", actions: [reply], intentIdentifiers: [], hiddenPreviewsBodyPlaceholder: hiddenContentString, options: carPlayOptions)
-                                groupRepliableMessageCategory = UNNotificationCategory(identifier: "gr", actions: [reply], intentIdentifiers: [INSearchForMessagesIntentIdentifier], hiddenPreviewsBodyPlaceholder: hiddenContentString, options: carPlayOptions)
-                                groupRepliableMediaMessageCategory = UNNotificationCategory(identifier: "gm", actions: [reply], intentIdentifiers: [], hiddenPreviewsBodyPlaceholder: hiddenContentString, options: carPlayOptions)
-                                channelMessageCategory = UNNotificationCategory(identifier: "c", actions: [], intentIdentifiers: [], hiddenPreviewsBodyPlaceholder: hiddenContentString, options: options)
-                                reactionMessageCategory = UNNotificationCategory(identifier: "t", actions: [], intentIdentifiers: [], hiddenPreviewsBodyPlaceholder: hiddenReactionContentString, options: options)
-                                storyCategory = UNNotificationCategory(identifier: "st", actions: [], intentIdentifiers: [], hiddenPreviewsBodyPlaceholder: hiddenStoryContentString, options: options)
-                                storyReactionCategory = UNNotificationCategory(identifier: "str", actions: [], intentIdentifiers: [], hiddenPreviewsBodyPlaceholder: hiddenStoryReactionContentString, options: options)
-                                // The unlock-video notification is read on the lock screen: its own text stands in while previews
-                                // are hidden.
-                                let callUnlockVideoCategory = UNNotificationCategory(identifier: CallUnlockVideoNotificationState.categoryIdentifier, actions: [], intentIdentifiers: [], hiddenPreviewsBodyPlaceholder: callUnlockVideoString, options: [])
-                                
-                                UNUserNotificationCenter.current().setNotificationCategories([
-                                    unknownMessageCategory,
-                                    repliableMessageCategory,
-                                    repliableMediaMessageCategory,
-                                    channelMessageCategory,
-                                    reactionMessageCategory,
-                                    groupRepliableMessageCategory,
-                                    groupRepliableMediaMessageCategory,
-                                    storyCategory,
-                                    storyReactionCategory,
-                                    callUnlockVideoCategory
-                                ])
-                                
-                                Logger.shared.log("App \(self.episodeId)", "register for notifications: invoke registerForRemoteNotifications")
-                                UIApplication.shared.registerForRemoteNotifications()
-                            }
-                        }
-                    })
-                default:
-                    break
-            }
-        })
+        // MARK: Swiftgram — notifications fully disabled: never request authorization, never register for remote notifications.
+        Logger.shared.log("App \(self.episodeId)", "register for notifications: disabled, completing with false")
+        completion(false)
     }
+
     
     @available(iOS 10.0, *)
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        if notification.request.content.userInfo[CallUnlockVideoNotificationState.userInfoKey] != nil {
-            completionHandler([])
-            return
-        }
-        
-        let _ = (accountIdFromNotification(notification, sharedContext: self.sharedContextPromise.get())
-        |> deliverOnMainQueue).start(next: { accountId in
-            if let context = self.contextValue {
-                if let accountId = accountId, context.context.account.id != accountId || notification.request.content.userInfo["url"] != nil {
-                    completionHandler([.banner, .list])
-                }
-            }
-        })
+        // MARK: Swiftgram — notifications fully disabled: never present a banner, list entry, sound or badge.
+        completionHandler([])
     }
+
     
     @available(iOS 12.0, *)
     func userNotificationCenter(_ center: UNUserNotificationCenter, openSettingsFor notification: UNNotification?) {
-        self.openNotificationSettingsWhenReady()
+        // MARK: Swiftgram — notifications fully disabled: never open notification settings.
     }
+
     
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void) {
         Logger.shared.log("App \(self.episodeId)", "handleEventsForBackgroundURLSession \(identifier)")

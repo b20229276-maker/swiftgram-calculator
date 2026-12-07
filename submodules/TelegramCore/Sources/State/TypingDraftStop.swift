@@ -2,6 +2,7 @@ import Foundation
 import Postbox
 import SwiftSignalKit
 internal import TelegramApi
+import SGGhostTyping
 
 // Applies a stop to the live draft at `peerAndThreadId`. Shared by the incoming
 // sendMessageStopDraftAction update and by the local Stop button, which cannot wait for a
@@ -88,6 +89,19 @@ func _internal_stopIncomingTypingDraft(postbox: Postbox, network: Network, peerI
     }
     |> mapToSignal { result -> Signal<Never, NoError> in
         guard let (inputPeer, randomId) = result else {
+            return .complete()
+        }
+        // Ghost Mode — Hide Typing (G4): the stop-draft action is still a
+        // `messages.setTyping` call from this client, so it is suppressed
+        // while the gate is on. The local optimistic update above has
+        // already hidden the draft; the peer's draft expires on its own
+        // timeout if the stop never arrives.
+        // NOTE (open product decision, PORT_NOTES §2/§10.3): suppressing
+        // the stop is a consistency choice — the user deliberately tapped
+        // Stop, so the tap could instead be treated as consent to send.
+        // If the parent decides that, drop this guard and document
+        // Stop-Draft as an intentional exception to Hide Typing.
+        guard GhostTypingGate.shouldSendDraftStop() else {
             return .complete()
         }
         var flags: Int32 = 0

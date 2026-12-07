@@ -3,9 +3,20 @@ internal import TelegramApi
 import Postbox
 import SwiftSignalKit
 import MtProtoKit
+import SGGhostRead
 
 
 func _internal_markAllChatsAsRead(postbox: Postbox, network: Network, stateManager: AccountStateManager) -> Signal<Void, NoError> {
+    // Ghost Mode G2 (SGGhostRead): "mark all as read" sends a readHistory
+    // for every unread dialog. While secretly-read is on it is a no-op
+    // (return .complete() — the caller has no result to report).
+    // NOTE (open product decision, PORT_NOTES §2/§10.1): explicit "Mark as
+    // Read" taps are gated as written here (consistent G2). If the parent
+    // later decides the tap is consent, drop this guard (and the P1-1C
+    // read-direction gate) and keep only the automatic-read gates.
+    guard GhostReadGate.shouldMarkRead() else {
+        return .complete()
+    }
     return network.request(Api.functions.messages.getDialogUnreadMarks(flags: 0, parentPeer: nil))
     |> map(Optional.init)
     |> `catch` { _ -> Signal<[Api.DialogPeer]?, NoError> in

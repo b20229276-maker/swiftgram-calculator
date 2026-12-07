@@ -11,6 +11,7 @@ swift_library(
     ],
     deps = [
         "//Swiftgram/SGSimpleSettings:SGSimpleSettings", # MARK: Swiftgram
+        "//Swiftgram/SGHiddenAccounts:SGHiddenAccounts", # MARK: Swiftgram — hidden accounts (H2)
         "//submodules/AsyncDisplayKit",
         "//submodules/Display",
         "//submodules/TelegramCore",

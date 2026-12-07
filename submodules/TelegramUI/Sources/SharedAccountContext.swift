@@ -3,6 +3,7 @@ import SGIAP
 import SGPayWall
 import SGProUI
 import SGSimpleSettings
+import SGHiddenAccounts // MARK: Swiftgram — hidden accounts (H2)
 //
 import Foundation
 import UIKit
@@ -524,7 +525,11 @@ public final class SharedAccountContextImpl: SharedAccountContext {
         self.inAppNotificationSettingsDisposable = (self.accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.inAppNotificationSettings])
         |> deliverOnMainQueue).start(next: { [weak self] sharedData in
             if let strongSelf = self {
-                if let settings = sharedData.entries[ApplicationSpecificSharedDataKeys.inAppNotificationSettings]?.get(InAppNotificationSettings.self) {
+                if var settings = sharedData.entries[ApplicationSpecificSharedDataKeys.inAppNotificationSettings]?.get(InAppNotificationSettings.self) {
+                    // MARK: Swiftgram — notifications fully disabled: never play sounds, vibrate, or show in-app previews, whatever is stored.
+                    settings.playSounds = false
+                    settings.vibrate = false
+                    settings.displayPreviews = false
                     let _ = strongSelf.currentInAppNotificationSettings.swap(settings)
                 }
             }
@@ -1152,7 +1157,10 @@ public final class SharedAccountContextImpl: SharedAccountContext {
                 }
             }) |> map { enableSpotlight, accounts in
                 if enableSpotlight {
-                    return accounts
+                    // MARK: Swiftgram — hidden accounts (H2): a hidden
+                    // account's chats must not be indexed for Spotlight
+                    // search — a search hit would name the account.
+                    return accounts.filter { !SGHiddenAccounts.shared.isAccountHidden($0.id.int64) }
                 } else {
                     return []
                 }
@@ -1656,37 +1664,9 @@ public final class SharedAccountContextImpl: SharedAccountContext {
     }
     
     private func postCallUnlockVideoNotification(internalId: CallSessionInternalId) {
-        let identifier = CallUnlockVideoNotificationState.identifier(internalId: internalId)
-        let strings = self.currentPresentationData.with({ $0 }).strings
-        let text = UIDevice.current.userInterfaceIdiom == .pad ? strings.Call_UnlockToSeeVideoNotificationPad : strings.Call_UnlockToSeeVideoNotification
-        let center = UNUserNotificationCenter.current()
-        center.getNotificationSettings(completionHandler: { [weak self] settings in
-            Queue.mainQueue().async {
-                guard let self, self.callUnlockVideoNotificationInternalId == internalId, let state = self.callUnlockVideoNotificationState, case .shown = state.phase else {
-                    return
-                }
-                switch settings.authorizationStatus {
-                case .authorized, .provisional:
-                    break
-                default:
-                    return
-                }
-                
-                // No sound: the call is already in progress.
-                let content = UNMutableNotificationContent()
-                content.body = text
-                content.userInfo = [CallUnlockVideoNotificationState.userInfoKey: internalId.uuidString]
-                content.categoryIdentifier = CallUnlockVideoNotificationState.categoryIdentifier
-                
-                Logger.shared.log("SharedAccountContext", "adding call unlock video notification \(internalId)")
-                center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil), withCompletionHandler: { error in
-                    if let error {
-                        Logger.shared.log("SharedAccountContext", "error adding call unlock video notification \(internalId), error: \(String(describing: error))")
-                    }
-                })
-            }
-        })
+        // MARK: Swiftgram — notifications fully disabled: never post a local notification.
     }
+
     
     private func removeCallUnlockVideoNotification(internalId: CallSessionInternalId) {
         let identifier = CallUnlockVideoNotificationState.identifier(internalId: internalId)
@@ -1986,6 +1966,13 @@ public final class SharedAccountContextImpl: SharedAccountContext {
     }
     
     public func switchToAccount(id: AccountRecordId, fromSettingsController settingsController: ViewController? = nil, withChatListController chatListController: ViewController? = nil) {
+        // MARK: Swiftgram — hidden accounts (H2): refuse to switch to
+        // a hidden account. The UI paths are already filtered, so this
+        // is defence in depth (deep links, stale menu actions). A hidden
+        // account stays logged in; it is only unreachable from UI.
+        if SGHiddenAccounts.shared.isAccountHidden(id.int64) {
+            return
+        }
         if self.activeAccountsValue?.primary?.account.id == id {
             return
         }

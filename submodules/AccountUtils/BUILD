@@ -14,6 +14,7 @@ swift_library(
         "//submodules/TelegramCore:TelegramCore",
         "//submodules/AccountContext:AccountContext",
         "//submodules/TelegramUIPreferences:TelegramUIPreferences",
+        "//Swiftgram/SGHiddenAccounts:SGHiddenAccounts", # MARK: Swiftgram — hidden accounts (H2)
     ],
     visibility = [
         "//visibility:public",

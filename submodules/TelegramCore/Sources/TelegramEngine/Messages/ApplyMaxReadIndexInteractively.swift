@@ -2,6 +2,7 @@ import Foundation
 import Postbox
 internal import TelegramApi
 import SwiftSignalKit
+import SGGhostRead
 
 
 func _internal_applyMaxReadIndexInteractively(postbox: Postbox, stateManager: AccountStateManager, index: MessageIndex) -> Signal<Void, NoError> {
@@ -38,6 +39,13 @@ func _internal_applyMaxReadMessageIdInteractively(postbox: Postbox, stateManager
         guard peerKeepsReadState(transaction.getPeer(messageId.peerId)) else {
             return false
         }
+        // Ghost Mode G2 (SGGhostRead): a notification reply or a Siri
+        // "mark as read" is still a read receipt. Report `false` (nothing
+        // applied) so the Siri intent can answer honestly instead of
+        // claiming success.
+        guard GhostReadGate.shouldMarkRead() else {
+            return false
+        }
         let index = transaction.getMessage(messageId)?.index ?? MessageIndex(id: messageId, timestamp: 0)
         _internal_applyMaxReadIndexInteractively(transaction: transaction, stateManager: stateManager, index: index)
         return true
@@ -48,6 +56,14 @@ func _internal_applyMaxReadIndexInteractively(transaction: Transaction, stateMan
     // A channel the account is not a member of has no read state on the server
     // (NonMemberChannelReadState.swift): nothing moves locally and no push is queued.
     guard peerKeepsReadState(transaction.getPeer(index.id.peerId)) else {
+        return
+    }
+    // Ghost Mode G2 (SGGhostRead): secretly-read means no read receipt.
+    // Return BEFORE applyInteractiveReadMaxIndex so nothing moves locally
+    // and no .Push operation is queued. Nothing is dropped — nothing was
+    // queued — so there is nothing to replay when ghost is turned off;
+    // the next open re-reads up to the newest message normally.
+    guard GhostReadGate.shouldMarkRead() else {
         return
     }
     let messageIds = transaction.applyInteractiveReadMaxIndex(index)
@@ -194,6 +210,12 @@ func _internal_toggleForumThreadUnreadMarkInteractively(transaction: Transaction
     
     let setToValue = setToValue ?? !(data.incomingUnreadCount != 0 || data.isMarkedUnread)
     
+    // Ghost Mode G2 (SGGhostRead): only the read direction is gated.
+    // setToValue == true (mark unread) always applies.
+    if !setToValue, !GhostReadGate.shouldMarkRead() {
+        return
+    }
+    
     if setToValue {
         data.isMarkedUnread = true
         if let entry = StoredMessageHistoryThreadInfo(data) {
@@ -231,6 +253,10 @@ func _internal_toggleForumThreadUnreadMarkInteractively(transaction: Transaction
 }
 
 func _internal_markForumThreadAsReadInteractively(transaction: Transaction, network: Network, viewTracker: AccountViewTracker, peerId: PeerId, threadId: Int64) {
+    // Ghost Mode G2 (SGGhostRead): unconditional read — gate it.
+    guard GhostReadGate.shouldMarkRead() else {
+        return
+    }
     guard let peer = transaction.getPeer(peerId) else {
         return
     }
@@ -278,6 +304,13 @@ func _internal_togglePeerUnreadMarkInteractively(transaction: Transaction, netwo
     }
     
     if peer.isForumOrMonoForum, !displayAsRegularChat {
+        // Ghost Mode G2 (SGGhostRead): this branch only ever marks threads
+        // read (readDiscussion / readSavedHistory), so gate it when the
+        // effective action is marking read. setToValue == true (mark unread)
+        // falls through to the stock behaviour below.
+        if (setToValue == nil || !(setToValue!)), !GhostReadGate.shouldMarkRead() {
+            return
+        }
         for item in transaction.getMessageHistoryThreadIndex(peerId: peerId, limit: 20) {
             guard var data = transaction.getMessageHistoryThreadInfo(peerId: peerId, threadId: item.threadId)?.data.get(MessageHistoryThreadData.self) else {
                 continue
@@ -333,7 +366,15 @@ func _internal_togglePeerUnreadMarkInteractively(transaction: Transaction, netwo
         
         if hasUnread {
             if setToValue == nil || !(setToValue!) {
-                _internal_readPeerHistoryToTopInteractively(transaction: transaction, peer: peer, principalNamespace: principalNamespace)
+                // Ghost Mode G2 (SGGhostRead): _internal_readPeerHistoryToTopInteractively
+                // calls transaction.applyInteractiveReadMaxIndex directly and
+                // bypasses the P1-1A funnel, so gate it here. The
+                // updateMarkAllMentionsSeen call below still runs — its
+                // network part is gated separately in AccountViewTracker (P6),
+                // while its local tag clearing stays.
+                if GhostReadGate.shouldMarkRead() {
+                    _internal_readPeerHistoryToTopInteractively(transaction: transaction, peer: peer, principalNamespace: principalNamespace)
+                }
                 viewTracker.updateMarkAllMentionsSeen(peerId: peerId, threadId: nil)
             }
         } else {

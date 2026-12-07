@@ -1,6 +1,7 @@
 // MARK: Swiftgram
 import SGStrings
 import SGSimpleSettings
+import SGGhostRead
 //
 
 import PasscodeCore
@@ -799,6 +800,13 @@ public final class AccountContextImpl: AccountContext {
     }
     
     public func applyMaxReadIndex(for location: ChatLocation, contextHolder: Atomic<ChatLocationContextHolder?>, messageIndex: EngineMessage.Index) {
+        // Ghost Mode G2 (SGGhostRead): UI-side stop before the engine is
+        // even asked. Redundant with P1-1A / P2 (the engine gates the same
+        // call), kept so the read decision is visible at the seam where
+        // TelegramUI hands it to TelegramCore.
+        guard GhostReadGate.shouldMarkRead() else {
+            return
+        }
         switch location {
         case .peer:
             let _ = self.engine.messages.applyMaxReadIndexInteractively(index: messageIndex).start()

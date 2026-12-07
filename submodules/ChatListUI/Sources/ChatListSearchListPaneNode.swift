@@ -1,4 +1,5 @@
 import Foundation
+import SGDownloadManager // MARK: Swiftgram — Download Manager (W14)
 import UIKit
 import AsyncDisplayKit
 import Display
@@ -1512,6 +1513,97 @@ private struct DownloadItem: Equatable {
     }
 }
 
+// MARK: Swiftgram Download Manager (W14)
+/// Host adapter between the stock download signals and
+/// `SGDownloadQueueController`. The pane feeds it the latest snapshots
+/// (in-progress `DownloadItem`s, completed `RenderedRecentDownloadItem`s
+/// and the composed per-entry progress, see the `.downloads` branch in
+/// `init`); the controller owns only sort/filter state and re-reads this
+/// store on every refresh. No parallel download DB: everything here
+/// comes from `FetchManagerImpl.entriesSummary` /
+/// `recentDownloadItems(postbox:)`.
+///
+/// Per-row pause/cancel/promote and the sort/filter/clear controls are
+/// NOT wired to UI here: the downloads pane renders plain
+/// `ChatListSearchEntry.message` rows with no row context-action hook
+/// and no header control surface. The controller methods exist for the
+/// Mac pass to wire to such a surface; until then the sort/filter
+/// choice (persisted under `sg.downloadManager.*`) is honoured in
+/// rendering below, and the actions are callable but uninvoked.
+private final class StockDownloadStore: SGDownloadStore {
+    private weak var context: AccountContext?
+    var latestInProgress: [DownloadItem] = []
+    var latestDone: [RenderedRecentDownloadItem] = []
+    /// Per-entry progress fraction, keyed by resource-id string, filled
+    /// from the composed `engine.resources.status` seam (see init).
+    var latestProgress: [String: Double] = [:]
+
+    init(context: AccountContext) {
+        self.context = context
+    }
+
+    func activeDownloads() -> [SGDownloadQueueItem] {
+        return self.latestInProgress.map { item in
+            let resourceId = item.resourceId.stringRepresentation
+            return SGDownloadQueueItem(
+                resourceId: resourceId,
+                sourceMessageKey: "\(item.message.id.peerId.toInt64()):\(item.message.id.id):\(item.message.id.namespace)",
+                date: item.message.timestamp,
+                size: findMediaResourceById(message: item.message, resourceId: item.resourceId)?.size,
+                progress: self.latestProgress[resourceId],
+                state: item.isPaused ? .paused : .downloading
+            )
+        }
+    }
+
+    func completedDownloads() -> [SGDownloadQueueItem] {
+        return self.latestDone.map { item in
+            SGDownloadQueueItem(
+                resourceId: item.resourceId,
+                sourceMessageKey: "\(item.message.id)",
+                date: item.timestamp,
+                size: item.size,
+                progress: 1.0,
+                state: .completed
+            )
+        }
+    }
+
+    @discardableResult func promoteToTop(resourceId: String) -> Bool {
+        guard let context = self.context, self.latestInProgress.contains(where: { $0.resourceId.stringRepresentation == resourceId }) else {
+            return false
+        }
+        (context.fetchManager as? FetchManagerImpl)?.raisePriority(resourceId: resourceId)
+        return true
+    }
+
+    @discardableResult func setPaused(_ paused: Bool, resourceId: String) -> Bool {
+        guard let context = self.context, self.latestInProgress.contains(where: { $0.resourceId.stringRepresentation == resourceId }) else {
+            return false
+        }
+        (context.fetchManager as? FetchManagerImpl)?.toggleInteractiveFetchPaused(resourceId: resourceId, isPaused: paused)
+        return true
+    }
+
+    @discardableResult func cancel(resourceId: String) -> Bool {
+        guard let context = self.context, self.latestInProgress.contains(where: { $0.resourceId.stringRepresentation == resourceId }) else {
+            return false
+        }
+        (context.fetchManager as? FetchManagerImpl)?.cancelInteractiveFetches(resourceId: resourceId)
+        return true
+    }
+
+    func clearCompleted() {
+        guard let context = self.context else {
+            return
+        }
+        // Destructive stock data loss (clears the RecentDownloads list).
+        // The host must confirm with the user before calling this; this
+        // store never calls it on its own.
+        let _ = clearRecentDownloadList(postbox: context.account.postbox).startStandalone()
+    }
+}
+
 private func filteredPeerSearchQueryResults(value: ([FoundPeer], [FoundPeer]), scope: TelegramSearchPeersScope) -> ([FoundPeer], [FoundPeer]) {
     switch scope {
     case .everywhere, .privateChats, .bots, .groups, .globalPosts:
@@ -2020,6 +2112,61 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
             fixedRecentlySearchedPeers = .single([])
         }
 
+        // MARK: Swiftgram Download Manager (W14)
+        // Host side of SGDownloadManager: the store holds the latest
+        // stock snapshots (fed by the signals below) and the controller
+        // owns the sort/filter choice (persisted `sg.downloadManager.*`).
+        let sgDownloadStore = StockDownloadStore(context: context)
+        let sgDownloadController = SGDownloadQueueController(store: sgDownloadStore)
+        // Per-entry progress, composed from the stock seam (R5): one
+        // `engine.resources.status` subscription per in-progress entry,
+        // mapped exactly as ChatListController.swift:552-646 does
+        // (.Local -> 1.0, .Remote -> 0.0, .Paused(p)/.Fetching(_, p) -> p).
+        // Do NOT estimate progress from MediaBox partial files, and do
+        // NOT leave it nil: nil is valid only before the first status
+        // emission for an entry. Queued-vs-downloading is NOT
+        // distinguished here — `MediaResourceStatus.Fetching(isActive:)`
+        // may carry it, but that was not verified; entries default to
+        // `.downloading` in the store (see w14-report.md seam #4).
+        let sgDownloadProgress: Signal<[String: Double], NoError>
+        if key == .downloads {
+            sgDownloadProgress = (context.fetchManager as! FetchManagerImpl).entriesSummary
+            |> mapToSignal { entries -> Signal<[String: Double], NoError> in
+                var progressSignals: [Signal<(String, Double), NoError>] = []
+                for entry in entries {
+                    switch entry.id.locationKey {
+                    case .messageId:
+                        progressSignals.append(context.engine.resources.status(resource: EngineMediaResource(entry.resourceReference.resource))
+                        |> map { status -> (String, Double) in
+                            let progress: Double
+                            switch status {
+                            case .Local:
+                                progress = 1.0
+                            case .Remote:
+                                progress = 0.0
+                            case let .Paused(value):
+                                progress = Double(value)
+                            case let .Fetching(_, value):
+                                progress = Double(value)
+                            }
+                            return (entry.resourceReference.resource.id.stringRepresentation, progress)
+                        })
+                    default:
+                        break
+                    }
+                }
+                if progressSignals.isEmpty {
+                    return .single([:])
+                }
+                return combineLatest(queue: .mainQueue(), progressSignals)
+                |> map { pairs in
+                    return Dictionary(pairs, uniquingKeysWith: { _, last in last })
+                }
+            }
+        } else {
+            sgDownloadProgress = .single([:])
+        }
+
         let downloadItems: Signal<(inProgressItems: [DownloadItem], doneItems: [RenderedRecentDownloadItem]), NoError>
         if key == .downloads {
             var firstTime = true
@@ -2044,7 +2191,11 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
 
                 return combineLatest(queue: .mainQueue(), itemSignals)
                 |> map { items -> (inProgressItems: [DownloadItem], doneItems: [RenderedRecentDownloadItem]) in
-                    return (items.compactMap { $0 }, recentDownloadItems)
+                    let inProgress = items.compactMap { $0 }
+                    // MARK: Swiftgram Download Manager (W14)
+                    sgDownloadStore.latestInProgress = inProgress
+                    sgDownloadStore.latestDone = recentDownloadItems
+                    return (inProgress, recentDownloadItems)
                 }
                 |> mapToSignal { value -> Signal<(inProgressItems: [DownloadItem], doneItems: [RenderedRecentDownloadItem]), NoError> in
                     if firstTime {
@@ -2128,9 +2279,9 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
 
         let communityId = self.communityId
 
-        let foundItems: Signal<([ChatListSearchEntry], Bool, String?)?, NoError> = combineLatest(queue: .mainQueue(), searchQuery, self.approvedGlobalPostQueryState.get(), searchOptions, self.searchScopePromise.get(), downloadItems, globalPostSearchStateType, isPremium)
+        let foundItems: Signal<([ChatListSearchEntry], Bool, String?)?, NoError> = combineLatest(queue: .mainQueue(), searchQuery, self.approvedGlobalPostQueryState.get(), searchOptions, self.searchScopePromise.get(), downloadItems, sgDownloadProgress, globalPostSearchStateType, isPremium)
         |> debounceOnMainThread
-        |> mapToSignal { [weak self] query, approvedGlobalPostQueryState, options, searchScope, downloadItems, _, _ -> Signal<([ChatListSearchEntry], Bool, String?)?, NoError> in
+        |> mapToSignal { [weak self] query, approvedGlobalPostQueryState, options, searchScope, downloadItems, sgDownloadProgress, _, _ -> Signal<([ChatListSearchEntry], Bool, String?)?, NoError> in
             if query == nil && (options == nil || options?.withUpdatedFolder(nil).isEmpty == true) && [.chats, .topics, .channels, .apps].contains(key) {
                 let _ = currentRemotePeers.swap(nil)
                 return .single(nil)
@@ -2161,6 +2312,33 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                     var entries: [ChatListSearchEntry] = []
                     var existingMessageIds = Set<MessageId>()
 
+                    // MARK: Swiftgram Download Manager (W14)
+                    // Refresh the SG queue from the latest stock snapshots
+                    // (fed by the downloadItems signal) + the composed
+                    // progress, then honour its sort/filter in rendering.
+                    // In-progress display order stays the STOCK priority
+                    // order (the entry ordering key is priority-based);
+                    // the SG date sort applies to the completed section.
+                    // With default settings (dateDescending, all) the
+                    // pane shows exactly what it showed before.
+                    sgDownloadStore.latestProgress = sgDownloadProgress
+                    sgDownloadController.refresh()
+                    let sgQueue = sgDownloadController.queue
+                    let sgInProgressItems = sgQueue.filter == .downloadedOnly ? [] : downloadItems.inProgressItems
+                    var sgDoneItems: [RenderedRecentDownloadItem] = []
+                    if sgQueue.filter != .notDownloadedOnly {
+                        for sgItem in sgQueue.completed {
+                            if let done = downloadItems.doneItems.first(where: { $0.resourceId == sgItem.resourceId }) {
+                                sgDoneItems.append(done)
+                            }
+                        }
+                        for done in downloadItems.doneItems {
+                            if !sgDoneItems.contains(where: { $0.resourceId == done.resourceId }) {
+                                sgDoneItems.append(done)
+                            }
+                        }
+                    }
+
                     var allPaused = true
                     for item in downloadItems.inProgressItems {
                         if !item.isPaused {
@@ -2169,7 +2347,7 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                         }
                     }
 
-                    for item in downloadItems.inProgressItems.sorted(by: { $0.priority < $1.priority }) {
+                    for item in sgInProgressItems.sorted(by: { $0.priority < $1.priority }) {
                         if existingMessageIds.contains(item.message.id) {
                             continue
                         }
@@ -2197,7 +2375,7 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
 
                         entries.append(.message(message, peer, nil, nil, presentationData, 1, nil, false, .downloading(item.priority), resource, .downloading, allPaused, nil, false, .everywhere))
                     }
-                    for item in downloadItems.doneItems.sorted(by: { ChatListSearchEntry.MessageOrderingKey.downloaded(timestamp: $0.timestamp, index: $0.message.index) < ChatListSearchEntry.MessageOrderingKey.downloaded(timestamp: $1.timestamp, index: $1.message.index) }) {
+                    for item in sgDoneItems {
                         if !item.isSeen {
                             Queue.mainQueue().async {
                                 self?.scheduleMarkRecentDownloadsAsSeen()

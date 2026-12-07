@@ -1,0 +1,167 @@
+import Foundation
+import SGFavoriteMessages
+import SGLogging
+
+/// Encode / decode / validate the backup document.
+///
+/// Decoding is deliberately strict about the envelope (`format`,
+/// `formatVersion`, `app`) and lenient about the contents: unknown settings
+/// keys are ignored, a wrongly-typed value for a known key is skipped, and
+/// an invalid category is dropped with a warning. A bad file is therefore
+/// always either rejected whole (envelope errors) or imported partially
+/// with an honest result — it never crashes and never applies garbage.
+public enum SGSettingsBackupCodec {
+    /// Hard cap on an imported file. A settings backup is a few KB; 5 MB
+    /// leaves ample room for large favourite/dialog category lists while
+    /// bounding the work a hostile file can cause.
+    public static let maxImportSize = 5 * 1024 * 1024
+
+    public static let fileExtension = "json"
+
+    /// `Swiftgram-Settings-2026-12-07.json` — Android's analogue is
+    /// `TurboSettingsFileName` (inventory §3.4).
+    public static func defaultFileName(date: Date = Date()) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return "Swiftgram-Settings-\(formatter.string(from: date)).json"
+    }
+
+    private static func makeEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        // Unix seconds, NOT ISO-8601: Worker 13's `FavoriteMessagesStore`
+        // encodes its dates this way, and the embedded FM section
+        // (`categories[].createdAt`) must encode exactly as Worker 13's
+        // own files do.
+        encoder.dateEncodingStrategy = .secondsSince1970
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return encoder
+    }
+
+    private static func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        return decoder
+    }
+
+    public static func encode(_ document: SGSettingsBackupDocument) throws -> Data {
+        do {
+            return try makeEncoder().encode(document)
+        } catch {
+            SGLogger.shared.log("SGSettingsBackup", "Encode failed: \(error)")
+            throw SGSettingsBackupError.writeFailed(underlying: error)
+        }
+    }
+
+    /// Decodes and validates. Returns the document plus non-fatal warnings
+    /// (e.g. categories dropped as invalid). Throws on any envelope problem
+    /// or on JSON that is not decodable at all.
+    public static func decode(from data: Data) throws -> (document: SGSettingsBackupDocument, warnings: [String]) {
+        if data.isEmpty {
+            throw SGSettingsBackupError.emptyFile
+        }
+        if data.count > maxImportSize {
+            throw SGSettingsBackupError.fileTooLarge(size: data.count, limit: maxImportSize)
+        }
+
+        // R4 fix (2026-12-07): the synthesized `Codable` init uses the
+        // struct's default values for MISSING keys, so a bare `{}` decoded
+        // successfully — `format`/`formatVersion`/`app` all defaulted to
+        // the correct values and the envelope guards below passed
+        // vacuously, and the (then non-optional) `dialogCategories`
+        // defaulted to `[]`, which a restore would have applied as a
+        // wipe. The envelope keys must therefore be PRESENT in the file,
+        // not merely equal to the expected values when present.
+        // (Non-dictionary top levels still fall through to the decoder
+        // below, which rejects them as invalid JSON.)
+        if let topObject = try? JSONSerialization.jsonObject(with: data),
+           let top = topObject as? [String: Any] {
+            guard top["format"] != nil else {
+                throw SGSettingsBackupError.wrongFormatIdentifier(found: nil)
+            }
+            guard top["formatVersion"] != nil else {
+                throw SGSettingsBackupError.unsupportedFormatVersion(found: nil)
+            }
+            guard top["app"] != nil else {
+                throw SGSettingsBackupError.wrongAppIdentifier(found: nil)
+            }
+        }
+
+        let decoded: SGSettingsBackupDocument
+        do {
+            decoded = try makeDecoder().decode(SGSettingsBackupDocument.self, from: data)
+        } catch {
+            SGLogger.shared.log("SGSettingsBackup", "Decode failed: \(error)")
+            throw SGSettingsBackupError.invalidJSON(underlying: error)
+        }
+
+        guard decoded.format == SGSettingsBackupDocument.formatIdentifier else {
+            throw SGSettingsBackupError.wrongFormatIdentifier(found: decoded.format)
+        }
+        guard decoded.formatVersion == SGSettingsBackupDocument.currentFormatVersion else {
+            throw SGSettingsBackupError.unsupportedFormatVersion(found: decoded.formatVersion)
+        }
+        guard decoded.app == SGSettingsBackupDocument.appIdentifier else {
+            throw SGSettingsBackupError.wrongAppIdentifier(found: decoded.app)
+        }
+
+        var document = decoded
+        var warnings: [String] = []
+
+        // Validate the favourite-messages section (Worker 13's shape):
+        // drop categories with an empty id/name, drop tags with zero ids
+        // or no categories, and drop the whole section when its version
+        // is newer than this build understands (Worker 13's `importBackup`
+        // would return nil for it anyway — failing here keeps the reason
+        // in the warnings instead of silently importing nothing).
+        if var favoriteMessages = document.favoriteMessages {
+            if favoriteMessages.sgFavoriteMessagesBackupVersion > FavoriteMessagesBackupSchema.backupVersion {
+                warnings.append("Dropped the favourite-message section: backup version \(favoriteMessages.sgFavoriteMessagesBackupVersion) is newer than this build understands (\(FavoriteMessagesBackupSchema.backupVersion)).")
+                document.favoriteMessages = nil
+            } else {
+                let validCategories = favoriteMessages.categories.filter { category in
+                    guard !category.id.trimmingCharacters(in: .whitespaces).isEmpty,
+                          !category.name.trimmingCharacters(in: .whitespaces).isEmpty else {
+                        warnings.append("Dropped a favourite-message category with an empty id or name.")
+                        return false
+                    }
+                    return true
+                }
+                let knownIds = Set(validCategories.map(\.id))
+                let validTags = favoriteMessages.tags.filter { tag in
+                    guard tag.peerId != 0 && tag.messageId != 0, !tag.categoryIds.isEmpty else {
+                        warnings.append("Dropped a favourite-message tag with an invalid message reference or no categories.")
+                        return false
+                    }
+                    return true
+                }.map { tag -> FavoriteMessagesBackupSchema.TagEntry in
+                    var tag = tag
+                    let kept = tag.categoryIds.filter { knownIds.contains($0) }
+                    if kept.count != tag.categoryIds.count {
+                        warnings.append("Dropped \(tag.categoryIds.count - kept.count) unknown category reference(s) from a favourite-message tag.")
+                    }
+                    tag.categoryIds = kept
+                    return tag
+                }.filter { !$0.categoryIds.isEmpty }
+                favoriteMessages.categories = validCategories
+                favoriteMessages.tags = validTags
+                document.favoriteMessages = favoriteMessages
+            }
+        }
+
+        // Validate dialog categories the same way (when present).
+        if let dialogCategories = document.dialogCategories {
+            let validDialogCategories = dialogCategories.filter { category in
+                guard !category.id.trimmingCharacters(in: .whitespaces).isEmpty,
+                      !category.title.trimmingCharacters(in: .whitespaces).isEmpty else {
+                    warnings.append("Dropped a dialog category with an empty id or title.")
+                    return false
+                }
+                return true
+            }
+            document.dialogCategories = validDialogCategories
+        }
+
+        return (document, warnings)
+    }
+}

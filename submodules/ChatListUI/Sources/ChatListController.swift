@@ -1,4 +1,7 @@
 import SGSimpleSettings // MARK: Swiftgram
+import SGFolderTabs // MARK: Swiftgram — Folder Tabs (W14)
+import SGProForward // MARK: Swiftgram — Pro Forward / unread-only (W15)
+import SGHiddenChats // MARK: Swiftgram — per-chat lock (H7)
 
 import Foundation
 import UIKit
@@ -220,6 +223,12 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
     private let isReorderingTabsValue = ValuePromise<Bool>(false)
     
     private(set) var tabContainerData: ([ChatListFilterTabEntry], Bool, Int32?)?
+
+    // MARK: Swiftgram Unread Only (W15)
+    /// Folder selected before the Unread Only toggle switched to the
+    /// unread folder, so turning the toggle off restores it. List-local
+    /// UI state, deliberately not a persisted setting.
+    private var sgPreviousFilterIdBeforeUnreadOnly: ChatListFilterTabEntryId?
     var hasTabs: Bool {
         if let tabContainerData = self.tabContainerData {
             let isEmpty = tabContainerData.0.count <= 1 || tabContainerData.1
@@ -1364,6 +1373,23 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
                         self.openFilterSettings()
                     })
                 })))
+                // MARK: Swiftgram Unread Only (W15)
+                // One-tap unread-only view, backed by the stock folder
+                // mechanism: a folder with categories == .all and
+                // excludeRead == true, which stock's `chatListFilterType`
+                // classifies `.unread` (ChatListFilterPresetController).
+                // There is no `.unread` folder kind — do not add one.
+                // Turning it off returns to the previous folder.
+                items.append(.action(ContextMenuActionItem(text: SGProForwardStrings.unreadOnlyTitle, icon: { theme in
+                    return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/ReadAll"), color: theme.contextMenu.primaryColor)
+                }, action: { [weak self] c, f in
+                    c?.dismiss(completion: {
+                        guard let self else {
+                            return
+                        }
+                        self.sgToggleUnreadOnly()
+                    })
+                })))
             }
             
             if filters.count > 1 {
@@ -1500,7 +1526,30 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
                     self.chatListDisplayNode.mainContainerNode.currentItemNode.clearHighlightAnimated(true)
                     return
                 }
-                
+
+                // MARK: Swiftgram — per-chat lock (H7, Worker 9).
+                // A locked chat stays visible; the passcode gates opening
+                // it. The gate presents the prompt itself and calls the
+                // continuation only on success; on cancel nothing opens.
+                // `peerSelected` runs in a `Task { @MainActor }`, so
+                // presenting here is safe. The continuation re-runs this
+                // same tap handler with the session unlock already
+                // recorded, so the second pass falls straight through.
+                // `peerSelected` is an optional closure
+                // (ChatListNode.swift:1257), hence the `?` re-dispatch.
+                // List-level only: global search, `openPeer` and
+                // notification/widget/share deep links are NOT gated yet
+                // (see the patch file) — do not claim whole-app gating.
+                if HiddenChatLockManager.shared.isLocked(peerIdValue: peer.id.toInt64(), accountId: self.context.account.id.int64),
+                   !HiddenChatLockManager.shared.isUnlockedInSession(peerIdValue: peer.id.toInt64()) {
+                    self.chatListDisplayNode.mainContainerNode.currentItemNode.clearHighlightAnimated(true)
+                    HiddenChatLockGate.gateOpen(peerIdValue: peer.id.toInt64(), accountId: self.context.account.id.int64, presenter: self) { [weak self] in
+                        guard let self else { return }
+                        self.chatListDisplayNode.mainContainerNode.peerSelected?(peer, threadId, animated, activateInput, promoInfo)
+                    }
+                    return
+                }
+
                 let subject: ChatControllerSubject? = nil
                 
                 var forumSourcePeer: Signal<EnginePeer?, NoError> = .single(nil)
@@ -4195,17 +4244,45 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
             
             let (_, items) = countAndFilterItems
             var filterItems: [ChatListFilterTabEntry] = []
+            // MARK: Swiftgram Folder Tabs (W14)
+            // Build the SGFolderTab list in the same pass: the raw
+            // ChatListFilter is in scope here (its categories/emoticon
+            // never reach the tab entry). Categories map: groups-only ->
+            // ["groups"], channels-only -> ["channels"], bots-only ->
+            // ["bots"], anything else (contacts / mixed / .all) -> [].
+            // R5: this map can NEVER produce ["supergroups"] — stock
+            // ChatListFilterPeerCategories has NO supergroups member
+            // (contacts/nonContacts/groups/channels/bots only); the
+            // groups flag covers groups AND supergroups together. The
+            // merge-groups rule in SGFolderTabList therefore never fires
+            // until a host classifies folders by inspecting the folder's
+            // included peers (plain group vs supergroup channel) — that
+            // classification does not exist yet, so the merge toggle is
+            // NOT functional (see w14-w15 report). Safe but dead.
+            var sgFolders: [SGFolderTab] = []
             
             for (filter, unreadCount, hasUnmutedUnread) in items {
                 switch filter {
                     case .allChats:
+                        let sgAllTab = SGFolderTab(id: 0, title: strongSelf.presentationData.strings.ChatList_Tabs_AllChats, kind: .all, unreadCount: unreadCount, hasUnmutedUnread: hasUnmutedUnread)
                         if let isPremium = isPremium, !isPremium && filterItems.count > 0 {
                             filterItems.insert(.all(unreadCount: 0), at: 0)
+                            sgFolders.insert(sgAllTab, at: 0)
                         } else {
                             filterItems.append(.all(unreadCount: 0))
+                            sgFolders.append(sgAllTab)
                         }
-                    case let .filter(id, title, _, _):
+                    case let .filter(id, title, emoticon, data):
                         filterItems.append(.filter(id: id, text: title, unread: ChatListFilterTabEntryUnreadCount(value: unreadCount, hasUnmuted: hasUnmutedUnread)))
+                        var sgCategories: Set<String> = []
+                        if data.categories == [.groups] {
+                            sgCategories = ["groups"]
+                        } else if data.categories == [.channels] {
+                            sgCategories = ["channels"]
+                        } else if data.categories == [.bots] {
+                            sgCategories = ["bots"]
+                        }
+                        sgFolders.append(SGFolderTab(id: id, title: title.text, emoticon: emoticon, kind: .folder(categories: sgCategories), unreadCount: unreadCount, hasUnmutedUnread: hasUnmutedUnread))
                 }
             }
             
@@ -4254,7 +4331,45 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
                 }
             }
             let filtersLimit = isPremium == false ? limits.maxFoldersCount : nil
-            strongSelf.tabContainerData = (resolvedItems, displayTabsAtBottom, filtersLimit) // MARK: Swiftgram
+            // MARK: Swiftgram Folder Tabs (W14)
+            // Drive the tab container from the SGFolderTabList instead of
+            // the raw filterItems: same entries, but in sgTabList order
+            // (sort / custom order / merge), with sgTabList's selection
+            // (merge-away fallback). Defaults are stock behaviour, so
+            // with default settings sgTabList.tabs == filterItems order.
+            // NOTE: no virtual .unread tab is appended here — it needs
+            // the host to back it with an excludeRead folder (see
+            // sgToggleUnreadOnly); SGFolderTab.Kind.unread stays
+            // host-gated until then.
+            // Change-on-swipe, hide-on-scroll, tab height and icon/text
+            // style are NOT wired here: they live in
+            // ChatListControllerNode / HorizontalTabsComponent, which this
+            // change does not touch (see w14-w15 report).
+            let sgTabSettings = SGFolderTabSettingsStore.shared.settings
+            let sgSelectedId: Int32 = {
+                switch selectedEntryId {
+                case .all:
+                    return 0
+                case let .filter(id):
+                    return id
+                }
+            }()
+            let sgTabList = SGFolderTabList.build(folders: sgFolders, settings: sgTabSettings, selectedId: sgSelectedId)
+            if case .chatList(.root) = strongSelf.location {
+                let sgOrderedEntries = sgTabList.tabs.compactMap { tab -> ChatListFilterTabEntry? in
+                    let entryId: ChatListFilterTabEntryId = tab.id == 0 ? .all : .filter(tab.id)
+                    return filterItems.first(where: { $0.id == entryId })
+                }
+                resolvedItems = sgTabSettings.hideTabs ? [] : sgOrderedEntries
+                if sgTabList.selectedId != sgSelectedId {
+                    selectedEntryId = sgTabList.selectedId == 0 ? .all : .filter(sgTabList.selectedId)
+                }
+            }
+            // Show-on-bottom (W14): OR the SG setting into the stock
+            // bottom-placement flag — ChatListControllerNode already lays
+            // the tab container below the list when tabContainerData.1
+            // is true (sgShouldDisplayBottomFolders).
+            strongSelf.tabContainerData = (resolvedItems, displayTabsAtBottom || sgTabSettings.showOnBottom, filtersLimit) // MARK: Swiftgram
             var availableFilters: [ChatListContainerNodeFilter] = []
             var hasAllChats = false
             for item in items {
@@ -4360,6 +4475,82 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
         })
     }
     
+    // MARK: Swiftgram Unread Only (W15)
+    /// Toggles the unread-only view. If the currently selected folder is
+    /// already the unread folder, switches back to the folder selected
+    /// before it (or All Chats). Otherwise selects the existing unread
+    /// folder, or creates one (categories == .all, excludeRead == true,
+    /// per `SGUnreadOnlyFilter.defaultFilter`) and then selects it. The
+    /// folder is a real synced folder — creating it is deliberate: stock
+    /// has no transient unread filter, and adding a `ChatListFilter`
+    /// case would touch ChatListFiltering + sync (out of scope).
+    /// New-folder id: same range/collision rule as stock's
+    /// `_internal_generateNewChatListFilterId` (2..<255, unused); that
+    /// helper is internal to TelegramCore, so the rule is replicated
+    /// here rather than imported.
+    private func sgToggleUnreadOnly() {
+        let currentFilter = self.chatListDisplayNode.mainContainerNode.currentItemFilter
+        let _ = (self.context.engine.peers.currentChatListFilters()
+        |> deliverOnMainQueue).startStandalone(next: { [weak self] filters in
+            guard let self else {
+                return
+            }
+            let unreadFolder = filters.first(where: { filter in
+                if case let .filter(_, _, _, data) = filter {
+                    return data.categories == .all && data.excludeRead
+                }
+                return false
+            })
+            if let unreadFolder = unreadFolder, currentFilter == .filter(unreadFolder.id) {
+                let previous = self.sgPreviousFilterIdBeforeUnreadOnly ?? .all
+                self.sgPreviousFilterIdBeforeUnreadOnly = nil
+                self.selectTab(id: previous, switchToChatsIfNeeded: true)
+                return
+            }
+            if let unreadFolder = unreadFolder {
+                self.sgPreviousFilterIdBeforeUnreadOnly = currentFilter
+                self.selectTab(id: .filter(unreadFolder.id), switchToChatsIfNeeded: true)
+                return
+            }
+            var newId: Int32 = 2
+            while true {
+                newId = Int32(2 + arc4random_uniform(255 - 2))
+                if !filters.contains(where: { $0.id == newId }) {
+                    break
+                }
+            }
+            let flags = SGUnreadOnlyFilter.defaultFilter.folderDataFlags
+            let newFilter: ChatListFilter = .filter(
+                id: newId,
+                title: ChatFolderTitle(text: SGProForwardStrings.unreadOnlyTitle, entities: [], enableAnimations: true),
+                emoticon: nil,
+                data: ChatListFilterData(
+                    isShared: false,
+                    hasSharedLinks: false,
+                    categories: .all,
+                    excludeMuted: flags.excludeMuted,
+                    excludeRead: flags.excludeRead,
+                    excludeArchived: flags.excludeArchived,
+                    includePeers: ChatListFilterIncludePeers(),
+                    excludePeers: [],
+                    color: nil
+                )
+            )
+            self.sgPreviousFilterIdBeforeUnreadOnly = currentFilter
+            let _ = (self.context.engine.peers.updateChatListFiltersInteractively { stateFilters in
+                var updated = stateFilters
+                updated.append(newFilter)
+                return updated
+            }
+            |> deliverOnMainQueue).startStandalone(completed: { [weak self] in
+                guard let self else {
+                    return
+                }
+                self.selectTab(id: .filter(newId), switchToChatsIfNeeded: true)
+            })
+        })
+    }
+
     private func readAllInFilter(id: Int32) {
         for filter in self.chatListDisplayNode.mainContainerNode.availableFilters {
             if case let .filter(filter) = filter, case let .filter(filterId, _, _, data) = filter, filterId == id {

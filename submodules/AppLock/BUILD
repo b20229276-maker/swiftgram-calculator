@@ -22,6 +22,8 @@ swift_library(
         "//submodules/AccountContext:AccountContext",
         "//submodules/AppLockState:AppLockState",
         "//submodules/PasscodeCore",
+        "//Swiftgram/SGCalculatorGate:SGCalculatorGate",
+        "//Swiftgram/SGPatternLock:SGPatternLock", # MARK: Swiftgram — pattern app lock (H8)
     ],
     visibility = [
         "//visibility:public",

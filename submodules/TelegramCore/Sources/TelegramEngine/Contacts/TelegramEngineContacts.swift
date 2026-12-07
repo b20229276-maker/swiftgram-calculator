@@ -1,3 +1,4 @@
+import SGHiddenChats // MARK: Swiftgram — hidden chats (H1): search filtering
 import Foundation
 import SwiftSignalKit
 import Postbox
@@ -57,10 +58,22 @@ public extension TelegramEngine {
         }
 
         public func searchRemotePeers(query: String, scope: TelegramSearchPeersScope = .everywhere) -> Signal<([FoundPeer], [FoundPeer]), NoError> {
+            // MARK: Swiftgram — hidden chats (H1): hidden peers never
+            // appear in search. FoundPeer carries the peer itself (there
+            // is no `FoundPeer.peerId` — filter on `peer.id.toInt64()`).
+            let hidden = HiddenChatStore(accountId: self.account.id.int64).hiddenPeerIdSet()
             return _internal_searchPeers(accountPeerId: self.account.peerId, postbox: self.account.postbox, network: self.account.network, query: query, scope: scope)
+            |> map { local, remote in
+                return (local.filter { !hidden.contains($0.peer.id.toInt64()) }, remote.filter { !hidden.contains($0.peer.id.toInt64()) })
+            }
         }
 
         public func searchLocalPeers(query: String, scope: TelegramSearchPeersScope = .everywhere, predicate: ChatListFilterPredicate? = nil) -> Signal<[EngineRenderedPeer], NoError> {
+            // MARK: Swiftgram — hidden chats (H1): hidden peers never
+            // appear in search. In-chat search (within an already-open
+            // chat) does not go through this signal, so filtering here
+            // only affects cross-chat/global search.
+            let hidden = HiddenChatStore(accountId: self.account.id.int64).hiddenPeerIdSet()
             return self.account.postbox.searchPeers(query: query, predicate: predicate)
             |> map { peers in
                 switch scope {
@@ -104,12 +117,19 @@ public extension TelegramEngine {
                     return []
                 }
             }
+            |> map { peers in
+                peers.filter { !hidden.contains($0.peerId.toInt64()) }
+            }
         }
 
         public func searchContacts(query: String) -> Signal<([EnginePeer], [EnginePeer.Id: EnginePeer.Presence]), NoError> {
+            // MARK: Swiftgram — hidden chats (H1): a hidden peer must not
+            // surface as a contact-search row either.
+            let hidden = HiddenChatStore(accountId: self.account.id.int64).hiddenPeerIdSet()
             return self.account.postbox.searchContacts(query: query)
             |> map { peers, presences in
-                return (peers.map(EnginePeer.init), presences.mapValues(EnginePeer.Presence.init))
+                let visiblePeers = peers.filter { !hidden.contains($0.id.toInt64()) }.map(EnginePeer.init)
+                return (visiblePeers, presences.filter { !hidden.contains($0.key.toInt64()) }.mapValues(EnginePeer.Presence.init))
             }
         }
         

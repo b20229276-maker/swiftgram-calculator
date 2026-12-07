@@ -4,6 +4,10 @@ load("@build_bazel_rules_apple//apple/testing/default_runner:ios_test_runner.bzl
 
 sgdeps = [
     "//Swiftgram/SGSimpleSettings:SGSimpleSettings",
+    "//Swiftgram/SGFolderTabs:SGFolderTabs", # MARK: Swiftgram — Folder Tabs (W14)
+    "//Swiftgram/SGDownloadManager:SGDownloadManager", # MARK: Swiftgram — Download Manager (W14)
+    "//Swiftgram/SGProForward:SGProForward", # MARK: Swiftgram — Pro Forward / unread-only (W15)
+    "//Swiftgram/SGHiddenChats:SGHiddenChats", # MARK: Swiftgram — hidden chats (H1) + per-chat lock (H7)
     "//Swiftgram/SGAPIWebSettings:SGAPIWebSettings",
     "//Swiftgram/SGAPIToken:SGAPIToken"
 ]

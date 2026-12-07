@@ -110,55 +110,8 @@ public final class DeviceAccess {
     public static func authorizationStatus(applicationInForeground: Signal<Bool, NoError>? = nil, siriAuthorization: (() -> AccessType)? = nil, subject: DeviceAccessSubject) -> Signal<AccessType, NoError> {
         switch subject {
             case .notifications:
-                let status = (Signal<AccessType, NoError> { subscriber in
-                    if #available(iOSApplicationExtension 10.0, iOS 10.0, *) {
-                        UNUserNotificationCenter.current().getNotificationSettings(completionHandler: { settings in
-                            switch settings.authorizationStatus {
-                                case .authorized:
-                                    if settings.alertSetting == .disabled {
-                                        subscriber.putNext(.unreachable)
-                                    } else {
-                                        subscriber.putNext(.allowed)
-                                    }
-                                case .denied:
-                                    subscriber.putNext(.denied)
-                                case .notDetermined:
-                                    subscriber.putNext(.notDetermined)
-                                default:
-                                    subscriber.putNext(.notDetermined)
-                            }
-                            subscriber.putCompletion()
-                        })
-                    } else {
-                        subscriber.putNext(.notDetermined)
-                        subscriber.putCompletion()
-                    }
-                    return EmptyDisposable
-                } |> afterNext { status in
-                    switch status {
-                        case .allowed, .unreachable:
-                            DeviceAccess.notificationsPromise.set(.single(nil))
-                        default:
-                            break
-                    }
-                } )
-                |> then(self.notifications
-                    |> mapToSignal { authorized -> Signal<AccessType, NoError> in
-                        if let authorized = authorized {
-                            return .single(authorized ? .allowed : .denied)
-                        } else {
-                            return .complete()
-                        }
-                    })
-                if let applicationInForeground = applicationInForeground {
-                    return applicationInForeground
-                    |> distinctUntilChanged
-                    |> mapToSignal { inForeground -> Signal<AccessType, NoError> in
-                        return status
-                    }
-                } else {
-                    return status
-                }
+                // MARK: Swiftgram — notifications fully disabled: always report denied, never query UNUserNotificationCenter.
+                return .single(.denied)
             case .contacts:
                 let status = Signal<AccessType, NoError> { subscriber in
                     switch CNContactStore.authorizationStatus(for: .contacts) {
@@ -549,12 +502,9 @@ public final class DeviceAccess {
                         }
                     })
                 case .notifications:
-                    if let registerForNotifications = registerForNotifications {
-                        registerForNotifications { result in
-                            self.notificationsPromise.set(.single(result))
-                            completion(result)
-                        }
-                    }
+                    // MARK: Swiftgram — notifications fully disabled: never invoke the registration closure.
+                    self.notificationsPromise.set(.single(false))
+                    completion(false)
                 case .siri:
                     if let requestSiriAuthorization = requestSiriAuthorization {
                         requestSiriAuthorization { result in

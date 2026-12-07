@@ -3,6 +3,7 @@ import Postbox
 import SwiftSignalKit
 internal import TelegramApi
 import MtProtoKit
+import SGGhostTyping
 
 
 public struct PeerActivitySpace: Hashable {
@@ -142,6 +143,18 @@ private func actionFromActivity(_ activity: PeerInputActivity?) -> Api.SendMessa
 }
 
 private func requestActivity(postbox: Postbox, network: Network, accountPeerId: PeerId, peerId: PeerId, threadId: Int64?, activity: PeerInputActivity?) -> Signal<Void, NoError> {
+    // Ghost Mode — Hide Typing (G4): suppress the network send of every
+    // local activity while the gate is on. Local activity records and all
+    // local UI are untouched; only the `messages.setTyping` /
+    // `messages.setEncryptedTyping` request is skipped. `activity == nil`
+    // is the "cancel" for an activity that was never sent, so it is
+    // suppressed too (nothing to cancel). Single-check form: the policy
+    // today suppresses ALL kinds uniformly (W6 recommendation, agreed by
+    // R2); the per-kind `shouldSendActivity(_:)` API is exercised by the
+    // P2 call-site patches instead.
+    if GhostTypingGate.isHideTypingActive {
+        return .complete()
+    }
     return postbox.transaction { transaction -> Signal<Void, NoError> in
         if let peer = transaction.getPeer(peerId) {
             if peerId == accountPeerId {

@@ -15,6 +15,7 @@ swift_library(
         "//Swiftgram/SGItemListUI:SGItemListUI",
         "//Swiftgram/SGLogging:SGLogging",
         "//Swiftgram/SGSimpleSettings:SGSimpleSettings",
+        "//Swiftgram/SGHiddenAccounts:SGHiddenAccounts", # MARK: Swiftgram — hidden accounts (H2)
         "//Swiftgram/SGStrings:SGStrings",
         "//Swiftgram/SGAPI:SGAPI",
         "//Swiftgram/SGAPIToken:SGAPIToken",

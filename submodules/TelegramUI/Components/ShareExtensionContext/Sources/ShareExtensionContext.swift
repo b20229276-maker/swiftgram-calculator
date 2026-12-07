@@ -1,4 +1,5 @@
 import SGSimpleSettings // MARK: Swiftgram
+import SGHiddenAccounts // MARK: Swiftgram — hidden accounts (H2)
 import UIKit
 import AsyncDisplayKit
 import Display
@@ -408,7 +409,20 @@ public class ShareRootControllerImpl {
                 |> take(1)
                 |> mapToSignal { accounts -> Signal<(ShareControllerEnvironment, ShareControllerAccountContext, [ShareControllerSwitchableAccount]), NoError> in
                     guard let primary = accounts.primary else { return .complete() }
-                    let contexts = accounts.accounts.map { $0.1 }
+                    // MARK: Swiftgram — hidden accounts (H2): the share
+                    // extension's account switcher must not list hidden
+                    // accounts. (The patch's anchor — a combineLatest
+                    // over activeAccountsWithInfo — is inside a dead
+                    // commented-out block at :335–381; this is the live
+                    // path that builds the switchable accounts.) The
+                    // primary can never be hidden, so it is kept
+                    // unconditionally.
+                    let contexts = accounts.accounts.filter { record in
+                        if record.0 == primary.account.id {
+                            return true
+                        }
+                        return !SGHiddenAccounts.shared.isAccountHidden(record.0.int64)
+                    }.map { $0.1 }
                     let environment = ShareControllerExtensionEnvironment(sharedContext: primary.sharedContext, accounts: contexts)
                     return combineLatest(contexts.map { accountContext in
                         accountContext.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: accountContext.account.peerId))

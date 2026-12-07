@@ -1,4 +1,6 @@
 import Foundation
+import SGProForward // MARK: Swiftgram — Pro Forward (W15)
+import SGSimpleSettings // MARK: Swiftgram — Pro Forward respects contextShowHideForwardName (W15)
 import UIKit
 import AsyncDisplayKit
 import Display
@@ -271,6 +273,59 @@ private func chatForwardOptions(selfController: ChatControllerImpl, sourceView: 
                     return updated
                 })
             })))
+        }
+        
+        // MARK: Swiftgram Pro Forward (W15)
+        // One-tap Pro Forward: a preset of the stock hide-sender-name
+        // attribute, using stock's own canHideNames / hideNamesEnabled
+        // values computed above. The stock Hide/Show Senders Name toggle
+        // is left untouched.
+        // FIX vs w15 patch: the patch's "Direct Forward" button is NOT
+        // added here. Its claimed destination ("the peer this sheet was
+        // opened for", ~line 171) is the SOURCE chat this sheet previews,
+        // not a destination — forwarding to it would be a no-op/self
+        // forward. `commitForwardDirectly` exists for a caller that has
+        // a real destination peer; this sheet has none.
+        if SGSimpleSettings.shared.contextShowHideForwardName {
+            var sgIsSecretChat = false
+            if case let .peer(peerId) = selfController.chatLocation, peerId.namespace == Namespaces.Peer.SecretChat {
+                sgIsSecretChat = true
+            }
+            let sgFlags = SGForwardedMessageFlags(
+                hasNotOwnMessages: hasNotOwnMessages,
+                hasOtherForwardableMessages: hasOther,
+                hasPaidContent: hasPaid,
+                isSecretChat: sgIsSecretChat,
+                hasRichTextMessages: hasRichMessages,
+                isPremium: isPremium
+            )
+            let sgPlan = SGProForwardPlanner.plan(flags: sgFlags, settings: SGProForwardSettingsStore().load())
+            switch sgPlan {
+            case .ready:
+                items.append(.action(ContextMenuActionItem(text: SGProForwardStrings.proForwardTitle, textColor: .primary, icon: { _ in
+                    return nil
+                }, iconAnimation: ContextMenuActionItem.IconAnimation(name: "message_preview_person_off"), action: { [weak selfController] _, f in
+                    // One tap: hide names and open peer selection with
+                    // forceHideNames, exactly as the stock flow does when
+                    // the toggle is on.
+                    selfController?.forwardMessagesPro(messageIds: messageIds)
+                    f(.default)
+                })))
+            case .needsPremium:
+                // Offer the item disabled, as stock does for the toggle,
+                // and route the tap to the stock Premium toast — never to
+                // a name-hidden forward.
+                items.append(.action(ContextMenuActionItem(text: SGProForwardStrings.proForwardTitle, textColor: .disabled, icon: { _ in
+                    return nil
+                }, iconAnimation: ContextMenuActionItem.IconAnimation(name: "message_preview_person_off"), action: { [weak selfController] c, f in
+                    if let contextController = c as? ContextController, let selfController {
+                        _ = maybePresentForwardRichTextPremiumToast(selfController: selfController, chatController: chatController, contextController: contextController, messageIds: messageIds)
+                    }
+                    f(.default)
+                })))
+            case .cannotHideNames:
+                break // Not offered: secret chat / paid / own-only / dice.
+            }
         }
         
         if hasCaptions && !hasPaid {

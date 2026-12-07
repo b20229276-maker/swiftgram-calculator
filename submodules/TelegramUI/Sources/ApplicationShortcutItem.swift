@@ -41,19 +41,9 @@ extension ApplicationShortcutItem {
 }
 
 func applicationShortcutItems(strings: PresentationStrings, otherAccountName: String?) -> [ApplicationShortcutItem] {
-    if let otherAccountName = otherAccountName {
-        return [
-            ApplicationShortcutItem(type: .search, title: strings.Common_Search, subtitle: nil),
-            ApplicationShortcutItem(type: .compose, title: strings.Compose_NewMessage, subtitle: nil),
-            ApplicationShortcutItem(type: .savedMessages, title: strings.Conversation_SavedMessages, subtitle: nil),
-            ApplicationShortcutItem(type: .account, title: strings.Shortcut_SwitchAccount, subtitle: otherAccountName)
-        ]
-    } else {
-        return [
-            ApplicationShortcutItem(type: .search, title: strings.Common_Search, subtitle: nil),
-            ApplicationShortcutItem(type: .compose, title: strings.Compose_NewMessage, subtitle: nil),
-            ApplicationShortcutItem(type: .savedMessages, title: strings.Conversation_SavedMessages, subtitle: nil),
-            ApplicationShortcutItem(type: .appIcon, title: strings.Shortcut_AppIcon, subtitle: nil)
-        ]
-    }
+    // SG: no Home Screen Quick Actions — never build any shortcut item, so a
+    // long-press on the app icon shows no chats, people, or app actions.
+    // Kept (returning empty) as defence in depth in case any other caller
+    // appears; the AppDelegate also clears UIApplication.shared.shortcutItems.
+    return []
 }

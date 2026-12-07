@@ -44,6 +44,19 @@
 "Settings.Stories.WarnBeforeView" = "Ask Before Viewing";
 "Settings.Stories.DisableSwipeToRecord" = "Disable Swipe to Record";
 
+"Settings.GhostMode.Header" = "GHOST MODE";
+"Settings.GhostMode.Enabled" = "Ghost Mode";
+"Settings.GhostMode.SecretlyRead" = "Secretly Read Messages";
+"Settings.GhostMode.SecretlyRead.Notice" = "Read others' messages without sending read tick (like conversation preview)";
+"Settings.GhostMode.HideOnlineStatus" = "Hide Online Status";
+"Settings.GhostMode.HideOnlineStatus.Notice" = "Your online status will be hidden from others (till you send a new message)";
+"Settings.GhostMode.HideTyping" = "Hide Typing";
+"Settings.GhostMode.HideTyping.Notice" = "Your status like typing, sending, recording etc... will not be sent to others";
+"Settings.GhostMode.Warning" = "Sending a message will make you appear online again, even while Ghost Mode is on.";
+"Settings.GhostMode.HideNextViews" = "Hide Next Views";
+"Settings.GhostMode.HideNextViews.Remaining" = "Hide Next Views — %@ remaining";
+"Settings.GhostMode.HideNextViews.Notice" = "Hide my views in the next 25 minutes. This device only — it cannot hide views already sent, or views sent from another device.";
+
 "Settings.Translation.QuickTranslateButton" = "Quick Translate button";
 "Settings.Translation.Backend" = "Service";
 /* Do not translate */
@@ -292,3 +305,28 @@
 "Settings.NY.Style.lightning" = "Lightning";
 "Settings.NY.Notice" = "Available for a limited time only!";
 "Settings.HideAccountInNotifications" = "Hide Account in Notifications";
+"Settings.BackupRestore" = "Backup & Restore";
+"Settings.BackupRestore.Save" = "Save Settings…";
+"Settings.BackupRestore.Save.Notice" = "Saves your Swiftgram settings, ghost mode, favourite-message categories and dialog categories to a file on this device. Hidden chats, hidden accounts and passcodes are never included.";
+"Settings.BackupRestore.Restore" = "Restore Settings…";
+"Settings.BackupRestore.Restore.Notice" = "Restores settings from a backup file. Settings in the file replace your current settings; favourite-message and dialog categories replace the stored lists. Restart the app afterwards to apply everything.";
+"Settings.BackupRestore.Reset" = "Reset All Settings";
+"Settings.BackupRestore.Reset.Notice" = "Resets all Swiftgram settings, ghost mode, favourite-message categories and dialog categories to their defaults. Your hidden chats, hidden accounts and passcodes are NOT affected.";
+
+/* Worker 3 settings rows — hidden chats / hidden accounts / pattern lock (w9–w11).
+   English only, like the Ghost Mode keys above; other locales fall back to the
+   key itself until translated through the normal localisation workflow. */
+"Settings.Hidden.Header" = "HIDDEN CHATS & ACCOUNTS";
+"Settings.Hidden.ChatsPasscode" = "Hidden Chats Passcode";
+"Settings.Hidden.ChatsPasscode.Set" = "Passcode set";
+"Settings.Hidden.ChatsPasscode.NotSet" = "No passcode set";
+"Settings.Hidden.ChatsPasscode.Change" = "Change Hidden-Chats Passcode";
+"Settings.Hidden.ChatsPasscode.Remove" = "Remove Hidden-Chats Passcode";
+"Settings.Hidden.Accounts" = "Hidden Accounts";
+"Settings.Hidden.Accounts.None" = "No hidden accounts";
+"Settings.Hidden.Accounts.Count" = "%@ hidden account(s)";
+"Settings.Hidden.Notice" = "Long-press the Settings tab and enter the hidden-chats passcode to see hidden chats.";
+"Settings.PatternLock" = "Pattern Lock";
+"Settings.PatternLock.Enrolled" = "Enrolled";
+"Settings.PatternLock.NotEnrolled" = "Not enrolled";
+"Settings.PatternLock.Remove" = "Turn Off Pattern";

@@ -1,5 +1,6 @@
 import Foundation
 import SGSimpleSettings
+import SGHiddenChats // MARK: Swiftgram — hidden chats in share list (H5)
 import UIKit
 import Display
 import AsyncDisplayKit
@@ -1220,7 +1221,16 @@ public final class ShareController: ViewController {
         self.peersDisposable.set((self.peers.get()
         |> deliverOnMainQueue).start(next: { [weak self] next in
             if let strongSelf = self {
-                strongSelf.controllerNode.updatePeers(context: strongSelf.currentContext, switchableAccounts: strongSelf.switchableAccounts, peers: next.0, accountPeer: next.1, defaultAction: strongSelf.defaultAction)
+                // MARK: Swiftgram — hidden chats (H5): hidden chats are
+                // excluded from the share sheet unless the user opted in
+                // (default off). The tuple rows cannot conform to
+                // HiddenChatDialogRepresentable, so the H5 rule is applied
+                // per row via isDialogVisible. The store is the *current*
+                // account's (currentContext), not the default account's.
+                let hiddenStore = HiddenChatStore(accountId: strongSelf.currentContext.accountId.int64)
+                let hidden = hiddenStore.hiddenPeerIdSet()
+                let visiblePeers = next.0.filter { HiddenChatFilter.isDialogVisible(peerIdValue: $0.peer.peerId.toInt64(), hidden: hidden, context: .shareSheet, accountId: hiddenStore.accountId) }
+                strongSelf.controllerNode.updatePeers(context: strongSelf.currentContext, switchableAccounts: strongSelf.switchableAccounts, peers: visiblePeers, accountPeer: next.1, defaultAction: strongSelf.defaultAction)
             }
         }))
         self._ready.set(self.controllerNode.ready.get())
@@ -2559,7 +2569,15 @@ public final class ShareController: ViewController {
         self.peersDisposable.set((self.peers.get()
         |> deliverOnMainQueue).start(next: { [weak self] next in
             if let strongSelf = self {
-                strongSelf.controllerNode.updatePeers(context: strongSelf.currentContext, switchableAccounts: strongSelf.switchableAccounts, peers: next.0, accountPeer: next.1, defaultAction: strongSelf.defaultAction)
+                // MARK: Swiftgram — hidden chats (H5): same exclusion as
+                // the init path above — this is the switchToAccount path,
+                // which rebuilds the peers for the newly selected account,
+                // so the filter must use the (already switched)
+                // currentContext's store here too.
+                let hiddenStore = HiddenChatStore(accountId: strongSelf.currentContext.accountId.int64)
+                let hidden = hiddenStore.hiddenPeerIdSet()
+                let visiblePeers = next.0.filter { HiddenChatFilter.isDialogVisible(peerIdValue: $0.peer.peerId.toInt64(), hidden: hidden, context: .shareSheet, accountId: hiddenStore.accountId) }
+                strongSelf.controllerNode.updatePeers(context: strongSelf.currentContext, switchableAccounts: strongSelf.switchableAccounts, peers: visiblePeers, accountPeer: next.1, defaultAction: strongSelf.defaultAction)
                 
                 if animateIn && !animatedIn {
                     animatedIn = true

@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import SGHiddenChats // MARK: Swiftgram — hidden chats (H1) + per-chat lock (H7)
 import SwiftSignalKit
 import ContextUI
 import AccountContext
@@ -596,6 +597,50 @@ func chatContextMenuItems(context: AccountContext, peerId: EnginePeer.Id, promoI
                             default:
                                  break
                             }
+                        }
+                    }
+
+                    // MARK: Swiftgram — hidden chats (H1) + per-chat lock (H7), Worker 9.
+                    // Titles come from Worker 9's descriptors so the menu
+                    // always agrees with the store state ("Hide chat" vs
+                    // "Unhide chat", "Lock chat" vs "Unlock chat"). The
+                    // actions present a passcode prompt from the chat list
+                    // controller when one is needed (hide/unhide while the
+                    // list is cryptor-locked; unlock-flag removal).
+                    // Saved Messages (the user's own peer) is refused
+                    // here: hiding it would strand the user with no way
+                    // back to their saved messages (R3 §6 item 7 — now
+                    // implemented at this anchor, which is reached for the
+                    // own peer; `isSavedMessages` is scoped inside the
+                    // `else` block above, so the same test
+                    // (`peerId == context.account.peerId`) is repeated
+                    // here). Promo entries already returned [] earlier.
+                    // Hide icon: there is no "Chat/Context Menu/Hide"
+                    // asset in the catalogue, so the row uses the nil-image
+                    // pattern (same as the Swiftgram Debug row in
+                    // PeerInfoScreen) rather than a missing-asset
+                    // reference. "Chat/Context Menu/Lock" exists.
+                    if peerId != context.account.peerId {
+                        do {
+                            let accountId = context.account.id.int64
+                            let peerIdValue = peerId.toInt64()
+                            let store = HiddenChatStore(accountId: accountId, cryptor: HiddenChatPasscodeManager.shared.cryptor)
+                            let hideAction = HiddenChatHideActions.menuAction(forPeerIdValue: peerIdValue, store: store)
+                            items.append(.action(ContextMenuActionItem(text: hideAction.title, icon: { theme in
+                                return generateTintedImage(image: nil, color: theme.contextMenu.primaryColor)
+                            }, action: { _, f in
+                                guard let controller = chatListController else { return }
+                                hideAction.perform(controller)
+                                f(.default)
+                            })))
+                            let lockAction = HiddenChatLockActions.menuAction(forPeerIdValue: peerIdValue, accountId: accountId)
+                            items.append(.action(ContextMenuActionItem(text: lockAction.title, icon: { theme in
+                                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Lock"), color: theme.contextMenu.primaryColor)
+                            }, action: { _, f in
+                                guard let controller = chatListController else { return }
+                                lockAction.perform(controller)
+                                f(.default)
+                            })))
                         }
                     }
 

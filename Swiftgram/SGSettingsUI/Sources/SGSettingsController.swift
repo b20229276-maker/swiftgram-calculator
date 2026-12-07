@@ -1,8 +1,12 @@
 // MARK: Swiftgram
 import SGLogging
 import SGSimpleSettings
+import SGStoryStealth
 import SGStrings
 import SGAPIToken
+import SGSettingsBackup
+import SGHiddenChats
+import SGHiddenAccounts
 
 import SGItemListUI
 import Foundation
@@ -42,6 +46,11 @@ private enum SGControllerSection: Int32, SGItemListSection {
     case contextMenu
     case accountColors
     case other
+    // Appended last (not after .stories) so the raw values of the existing
+    // sections do not shift; display order follows entry order, not enum order.
+    case ghost
+    case backupRestore
+    case hidden
 }
 
 private enum SGBoolSetting: String {
@@ -60,6 +69,11 @@ private enum SGBoolSetting: String {
     case rememberLastFolder
     case sendLargePhotos
     case storyStealthMode
+    case ghostModeEnabled
+    case ghostSecretlyRead
+    case ghostHideOnlineStatus
+    case ghostHideTyping
+    case hideNextViews
     case disableSwipeToRecordStory
     case disableDeleteChatSwipeOption
     case quickTranslateButton
@@ -129,6 +143,21 @@ private enum SGSliderSetting: String {
 private enum SGDisclosureLink: String {
     case contentSettings
     case languageSettings
+    case backupRestore
+    case hiddenAccounts
+}
+
+/// Actions for the Hidden section's rows (`.action` entries). The
+/// hidden-chats passcode is managed here, not in a disclosure screen:
+/// Set (no passcode yet), Change (verifies the old code first, inside
+/// the setup screen), Remove (passcode prompt first, then removal).
+/// Hidden chats stay PIN-only — there is deliberately no pattern row
+/// here (W11/R4 blocker: a pattern hash cannot derive the PBKDF2 list
+/// key).
+private enum SGHiddenSettingsAction: String, Hashable {
+    case setHiddenChatsPasscode
+    case changeHiddenChatsPasscode
+    case removeHiddenChatsPasscode
 }
 
 private struct PeerNameColorScreenState: Equatable {
@@ -217,6 +246,48 @@ private func SGControllerEntries(presentationData: PresentationData, callListSet
     } else {
         id.increment(2)
     }
+
+    // Ghost Mode (Android TurboTel/KRGram port, G1–G4). Placed right after the
+    // Stories section, whose story-stealth row is also shown here so all
+    // stealth behaviour lives in one place. No gating logic here — Workers 4–6
+    // read SGSimpleSettings.ghost* / isGhost*Active and gate the MTProto calls.
+    entries.append(.header(id: id.count, section: .ghost, text: i18n("Settings.GhostMode.Header", lang), badge: nil))
+    entries.append(.toggle(id: id.count, section: .ghost, settingName: .ghostModeEnabled, value: SGSimpleSettings.shared.ghostModeEnabled, text: i18n("Settings.GhostMode.Enabled", lang), enabled: true))
+    entries.append(.toggle(id: id.count, section: .ghost, settingName: .ghostSecretlyRead, value: SGSimpleSettings.shared.ghostSecretlyRead, text: i18n("Settings.GhostMode.SecretlyRead", lang), enabled: SGSimpleSettings.shared.ghostModeEnabled))
+    entries.append(.notice(id: id.count, section: .ghost, text: i18n("Settings.GhostMode.SecretlyRead.Notice", lang)))
+    entries.append(.toggle(id: id.count, section: .ghost, settingName: .ghostHideOnlineStatus, value: SGSimpleSettings.shared.ghostHideOnlineStatus, text: i18n("Settings.GhostMode.HideOnlineStatus", lang), enabled: SGSimpleSettings.shared.ghostModeEnabled))
+    entries.append(.notice(id: id.count, section: .ghost, text: i18n("Settings.GhostMode.HideOnlineStatus.Notice", lang)))
+    entries.append(.notice(id: id.count, section: .ghost, text: i18n("Settings.GhostMode.Warning", lang)))
+    entries.append(.toggle(id: id.count, section: .ghost, settingName: .ghostHideTyping, value: SGSimpleSettings.shared.ghostHideTyping, text: i18n("Settings.GhostMode.HideTyping", lang), enabled: SGSimpleSettings.shared.ghostModeEnabled))
+    entries.append(.notice(id: id.count, section: .ghost, text: i18n("Settings.GhostMode.HideTyping.Notice", lang)))
+    if SGSimpleSettings.shared.canUseStealthMode {
+        // Same setting as the Stories-section row above (one setting, shown in
+        // both places); setBoolValue triggers a rebuild so the two rows stay
+        // in sync. No new setting is created here.
+        entries.append(.toggle(id: id.count, section: .ghost, settingName: .storyStealthMode, value: SGSimpleSettings.shared.storyStealthMode, text: strings.Story_StealthMode_Title, enabled: true))
+        entries.append(.notice(id: id.count, section: .ghost, text: strings.Story_StealthMode_ControlText))
+    } else {
+        id.increment(2)
+    }
+
+    // Hide Next Views (G6) — local 25-minute story-view window. Coordinator
+    // decision (PORT_NOTES §2, adopting R3): offered WITHOUT canUseStealthMode
+    // (the timer never calls the Premium server method
+    // stories.activateStealthMode and never reads that flag), Ghost-Mode-gated
+    // (enabled only while Ghost Mode is on), labelled local-only, and it must
+    // never open the Premium flow. Toggle ON = a window is running (label
+    // shows the remaining time, refreshed when the section rebuilds);
+    // toggling off cancels the window. No new SGSimpleSettings key — the
+    // timer state lives in SGStoryStealth's own UserDefaults key.
+    let hideNextViewsText: String
+    if let remaining = SGStoryStealthTimer.hideNextViewsRemaining() {
+        let remainingText = String(format: "%d:%02d", Int(remaining) / 60, Int(remaining) % 60)
+        hideNextViewsText = i18n("Settings.GhostMode.HideNextViews.Remaining", lang, remainingText)
+    } else {
+        hideNextViewsText = i18n("Settings.GhostMode.HideNextViews", lang)
+    }
+    entries.append(.toggle(id: id.count, section: .ghost, settingName: .hideNextViews, value: SGSimpleSettings.shared.ghostModeEnabled && SGStoryStealthTimer.isHideNextViewsActive(), text: hideNextViewsText, enabled: SGSimpleSettings.shared.ghostModeEnabled))
+    entries.append(.notice(id: id.count, section: .ghost, text: i18n("Settings.GhostMode.HideNextViews.Notice", lang)))
 
     
     entries.append(.header(id: id.count, section: .translation, text: strings.Localization_TranslateMessages.uppercased(), badge: nil))
@@ -334,13 +405,45 @@ private func SGControllerEntries(presentationData: PresentationData, callListSet
     entries.append(.toggle(id: id.count, section: .other, settingName: .hidePhoneInSettings, value: SGSimpleSettings.shared.hidePhoneInSettings, text: i18n("Settings.HidePhoneInSettingsUI", lang), enabled: true))
     entries.append(.notice(id: id.count, section: .other, text: i18n("Settings.HidePhoneInSettingsUI.Notice", lang)))
     entries.append(.toggle(id: id.count, section: .other, settingName: .hideAccountInNotifications, value: SGSimpleSettings.shared.hideAccountInNotifications, text: i18n("Settings.HideAccountInNotifications", lang), enabled: true))
-    
+
+    entries.append(.header(id: id.count, section: .backupRestore, text: i18n("Settings.BackupRestore", lang), badge: nil))
+    entries.append(.disclosure(id: id.count, section: .backupRestore, link: .backupRestore, text: i18n("Settings.BackupRestore", lang)))
+
+    // Hidden chats & accounts (H1–H3, H2) — Worker 3 settings rows.
+    // Until these rows existed, (i) no hidden-chats passcode could be set
+    // up from settings at all: the long-press reveal only offers setup
+    // once a passcode is set or hidden chats already exist, so first-time
+    // setup was unreachable; and (ii) hidden accounts had no Show UI —
+    // hide was wired in the menus but a hidden account was unreachable
+    // in-app. Both gaps are closed here. The passcode rows are `.action`
+    // entries (their handlers present plain-UIKit prompt/setup screens);
+    // Hidden Accounts is a disclosure that opens the management screen,
+    // gated behind the passcode when one is set (see openDisclosureLink).
+    entries.append(.header(id: id.count, section: .hidden, text: i18n("Settings.Hidden.Header", lang), badge: nil))
+    if HiddenChatPasscodeManager.shared.hasPasscode {
+        entries.append(.action(id: id.count, section: .hidden, actionType: SGHiddenSettingsAction.changeHiddenChatsPasscode as AnyHashable, text: i18n("Settings.Hidden.ChatsPasscode.Change", lang), kind: .generic))
+        entries.append(.action(id: id.count, section: .hidden, actionType: SGHiddenSettingsAction.removeHiddenChatsPasscode as AnyHashable, text: i18n("Settings.Hidden.ChatsPasscode.Remove", lang), kind: .destructive))
+        entries.append(.notice(id: id.count, section: .hidden, text: i18n("Settings.Hidden.ChatsPasscode.Set", lang)))
+    } else {
+        entries.append(.action(id: id.count, section: .hidden, actionType: SGHiddenSettingsAction.setHiddenChatsPasscode as AnyHashable, text: i18n("Settings.Hidden.ChatsPasscode", lang), kind: .generic))
+        entries.append(.notice(id: id.count, section: .hidden, text: i18n("Settings.Hidden.ChatsPasscode.NotSet", lang)))
+    }
+    entries.append(.disclosure(id: id.count, section: .hidden, link: .hiddenAccounts, text: i18n("Settings.Hidden.Accounts", lang)))
+    let hiddenAccountCount = SGHiddenAccounts.shared.hiddenAccountIds.count
+    entries.append(.notice(id: id.count, section: .hidden, text: hiddenAccountCount == 0 ? i18n("Settings.Hidden.Accounts.None", lang) : i18n("Settings.Hidden.Accounts.Count", lang, "\(hiddenAccountCount)")))
+    entries.append(.notice(id: id.count, section: .hidden, text: i18n("Settings.Hidden.Notice", lang)))
+
     return filterSGItemListUIEntrires(entries: entries, by: state.searchQuery)
 }
 
 public func sgSettingsController(context: AccountContext/*, focusOnItemTag: Int? = nil*/) -> ViewController {
     var presentControllerImpl: ((ViewController, ViewControllerPresentationArguments?) -> Void)?
     var pushControllerImpl: ((ViewController) -> Void)?
+    // Plain-UIKit presenter for the hidden-chats prompt/setup screens and
+    // the hidden-accounts list: those are `UIViewController`s, not
+    // Telegram `ViewController`s, so neither `presentControllerImpl` nor
+    // `pushControllerImpl` accepts them.
+    var presentUIKitControllerImpl: ((UIViewController) -> Void)?
     var presentOneFromManyImpl: ((SGOneFromManySetting, [SGOneFromManyOption]) -> Void)?
 //    var getRootControllerImpl: (() -> UIViewController?)?
 //    var getNavigationControllerImpl: (() -> NavigationController?)?
@@ -419,6 +522,27 @@ public func sgSettingsController(context: AccountContext/*, focusOnItemTag: Int?
             SGSimpleSettings.shared.sendLargePhotos = value
         case .storyStealthMode:
             SGSimpleSettings.shared.storyStealthMode = value
+            simplePromise.set(true) // Trigger update so the second story-stealth row (Ghost Mode section) stays in sync
+        case .ghostModeEnabled:
+            SGSimpleSettings.shared.ghostModeEnabled = value
+            simplePromise.set(true) // Trigger update for 'enabled' field of the sub-toggles
+        case .ghostSecretlyRead:
+            SGSimpleSettings.shared.ghostSecretlyRead = value
+        case .ghostHideOnlineStatus:
+            SGSimpleSettings.shared.ghostHideOnlineStatus = value
+        case .ghostHideTyping:
+            SGSimpleSettings.shared.ghostHideTyping = value
+        case .hideNextViews:
+            // Hide Next Views (G6): a toggle whose ON state means "window
+            // running". Starting requires Ghost Mode on (the row is disabled
+            // otherwise); cancelling needs no gate. Rebuilds the section so
+            // the row shows the countdown.
+            if value {
+                SGStoryStealthTimer.startHideNextViews(ghostModeEnabled: SGSimpleSettings.shared.ghostModeEnabled)
+            } else {
+                SGStoryStealthTimer.cancelHideNextViews()
+            }
+            simplePromise.set(true)
         case .disableSwipeToRecordStory:
             SGSimpleSettings.shared.disableSwipeToRecordStory = value
         case .quickTranslateButton:
@@ -696,6 +820,79 @@ public func sgSettingsController(context: AccountContext/*, focusOnItemTag: Int?
                     }
                     strongContext.sharedContext.applicationBindings.openUrl(url)
                 })
+            case .backupRestore:
+                pushControllerImpl?(SGSettingsBackupController())
+            case .hiddenAccounts:
+                // Show is gated behind the hidden-chats passcode (W10
+                // §3.6): the management screen only opens after the
+                // prompt succeeds. When no passcode is set there is
+                // nothing to gate with — open directly.
+                let manager = HiddenChatPasscodeManager.shared
+                let openAccounts: () -> Void = {
+                    let list = SGHiddenAccountsController(context: context)
+                    let navigation = UINavigationController(rootViewController: list)
+                    navigation.modalPresentationStyle = .formSheet
+                    presentUIKitControllerImpl?(navigation)
+                }
+                if manager.hasPasscode, !manager.isSessionUnlocked {
+                    let prompt = HiddenChatPasscodePromptViewController(manager: manager) { result in
+                        if result == .authenticated {
+                            openAccounts()
+                        }
+                    }
+                    presentUIKitControllerImpl?(prompt)
+                } else {
+                    openAccounts()
+                }
+        }
+    }, action: { [weak context] action in
+        guard let context, let hiddenAction = action as? SGHiddenSettingsAction else {
+            return
+        }
+        // The hidden-chats passcode store for this account. The setup
+        // screen receives the passcode manager's cryptor, so setting a
+        // passcode encrypts a pre-existing cleartext list and changing
+        // one re-encrypts it (HiddenChatPasscodeManager.setPasscode /
+        // changePasscode rewrite the store under the new key).
+        let manager = HiddenChatPasscodeManager.shared
+        let store = HiddenChatStore(accountId: context.account.id.int64, cryptor: manager.cryptor)
+        let refreshRows: () -> Void = {
+            simplePromise.set(true)
+        }
+        switch hiddenAction {
+        case .setHiddenChatsPasscode:
+            let setup = HiddenChatPasscodeSetupViewController(manager: manager, mode: .setup, store: store) { _ in
+                refreshRows()
+            }
+            presentUIKitControllerImpl?(setup)
+        case .changeHiddenChatsPasscode:
+            // `.change` verifies the old code inside the setup screen
+            // before accepting a new one.
+            let setup = HiddenChatPasscodeSetupViewController(manager: manager, mode: .change, store: store) { _ in
+                refreshRows()
+            }
+            presentUIKitControllerImpl?(setup)
+        case .removeHiddenChatsPasscode:
+            // Removal requires the current code: prompt first, then act
+            // on the fresh authentication. The code value is never
+            // passed around (same pattern as
+            // HiddenChatListViewController.offerRemovePasscode).
+            let prompt = HiddenChatPasscodePromptViewController(manager: manager) { result in
+                guard result == .authenticated else {
+                    return
+                }
+                do {
+                    try manager.removePasscodeAfterAuthentication(store: store)
+                } catch {
+                    // The session expired between the prompt and the
+                    // call (background/lock). The passcode is still set,
+                    // so the rows are unchanged and the user can retry.
+                    // No alert is presented here: the hub has no
+                    // UIKit alert path that does not need a new import.
+                }
+                refreshRows()
+            }
+            presentUIKitControllerImpl?(prompt)
         }
     }, searchInput: { searchQuery in
         updateState { state in
@@ -755,6 +952,9 @@ public func sgSettingsController(context: AccountContext/*, focusOnItemTag: Int?
     }
     pushControllerImpl = { [weak controller] c in
         (controller?.navigationController as? NavigationController)?.pushViewController(c)
+    }
+    presentUIKitControllerImpl = { [weak controller] c in
+        controller?.present(c, animated: true)
     }
 //    getRootControllerImpl = { [weak controller] in
 //        return controller?.view.window?.rootViewController

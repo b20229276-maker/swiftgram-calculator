@@ -9,6 +9,7 @@ import AccountContext
 import UniversalMediaPlayer
 import TelegramAudio
 import TelegramPresentationData
+import SGGhostOnline
 
 private struct AccountTasks {
     let stateSynchronization: Bool
@@ -81,6 +82,7 @@ public final class SharedWakeupManager {
     private var accountSettingsDisposable: Disposable?
     private var inForegroundDisposable: Disposable?
     private var hasActiveAudioSessionDisposable: Disposable?
+    private var ghostOnlineDisposable: Disposable?
     private var tasksDisposable: Disposable?
     private var pendingMediaUploadsDisposable: Disposable?
     private var pendingStoryUploadsDisposable: Disposable?
@@ -174,6 +176,19 @@ public final class SharedWakeupManager {
                 return
             }
             strongSelf.hasActiveAudioSession = value
+            strongSelf.checkTasks()
+        })
+        
+        // MARK: Swiftgram — ghost hide-online (G3): re-evaluate presence
+        // whenever the ghost flags change, so toggling Hide Online Status
+        // takes effect immediately (no restart, no fg/bg transition).
+        // SGGhostOnline.hideOnlineActiveSignal() emits the current value
+        // first, so this also applies the stored setting at launch.
+        self.ghostOnlineDisposable = (SGGhostOnline.hideOnlineActiveSignal()
+        |> deliverOnMainQueue).startStrict(next: { [weak self] _ in
+            guard let strongSelf = self else {
+                return
+            }
             strongSelf.checkTasks()
         })
         
@@ -358,6 +373,7 @@ public final class SharedWakeupManager {
         self.accountSettingsDisposable?.dispose()
         self.inForegroundDisposable?.dispose()
         self.hasActiveAudioSessionDisposable?.dispose()
+        self.ghostOnlineDisposable?.dispose()
         self.tasksDisposable?.dispose()
         self.pendingMediaUploadsDisposable?.dispose()
         self.pendingStoryUploadsDisposable?.dispose()
@@ -1147,7 +1163,7 @@ public final class SharedWakeupManager {
                     account.shouldBeServiceTaskMaster.set(.single(.never))
                 }
                 account.shouldExplicitelyKeepWorkerConnections.set(.single(tasks.backgroundAudio || tasks.backgroundLocation || tasks.importantTasks.pendingStoryCount != 0 || tasks.importantTasks.pendingMessageCount != 0))
-                account.shouldKeepOnlinePresence.set(.single(primary && self.inForeground))
+                account.shouldKeepOnlinePresence.set(.single(SGGhostOnline.gatedShouldKeepOnlinePresence(primary: primary, inForeground: self.inForeground)))
                 account.shouldKeepBackgroundDownloadConnections.set(.single(tasks.backgroundDownloads))
             }
             

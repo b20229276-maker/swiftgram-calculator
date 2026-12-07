@@ -3,6 +3,8 @@ import SwiftSignalKit
 import TelegramCore
 import TelegramUIPreferences
 import AccountContext
+// MARK: Swiftgram — hidden accounts (H2)
+import SGHiddenAccounts
 
 // MARK: Swiftgram
 public let maximumSwiftgramNumberOfAccounts = 500
@@ -14,6 +16,21 @@ public func activeAccountsAndPeers(context: AccountContext, includePrimary: Bool
     let sharedContext = context.sharedContext
     return context.sharedContext.activeAccountContexts
     |> mapToSignal { primary, activeAccounts, _ -> Signal<((AccountContext, EnginePeer)?, [(AccountContext, EnginePeer, Int32)]), NoError> in
+        // MARK: Swiftgram — hidden accounts (H2): drop hidden accounts
+        // before any UI sees them. The current (primary) account can never
+        // be hidden (SGHiddenAccounts refuses to hide it), so it always
+        // survives this filter. The account stays logged in; only UI
+        // iteration skips it. Background iteration elsewhere is NOT
+        // filtered. (R4 fix: the filtered list keeps its own name —
+        // `visibleAccounts` — the first draft redeclared the closure
+        // parameter `activeAccounts`.)
+        let hiddenIds = SGHiddenAccounts.shared.hiddenAccountIds
+        let visibleAccounts = activeAccounts.filter { record in
+            if let primary = primary, record.0 == primary.account.id {
+                return true
+            }
+            return !hiddenIds.contains(record.0.int64)
+        }
         var accounts: [Signal<(AccountContext, EnginePeer, Int32)?, NoError>] = []
         func accountWithPeer(_ context: AccountContext) -> Signal<(AccountContext, EnginePeer, Int32)?, NoError> {
             return combineLatest(context.account.postbox.peerView(id: context.account.peerId), renderedTotalUnreadCount(accountManager: sharedContext.accountManager, engine: context.engine))
@@ -37,7 +54,7 @@ public func activeAccountsAndPeers(context: AccountContext, includePrimary: Bool
                 }
             }
         }
-        for (_, context, _) in activeAccounts {
+        for (_, context, _) in visibleAccounts {
             accounts.append(accountWithPeer(context))
         }
         

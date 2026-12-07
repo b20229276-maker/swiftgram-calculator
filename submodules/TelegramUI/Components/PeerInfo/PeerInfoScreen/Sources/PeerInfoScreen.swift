@@ -3,6 +3,8 @@ import SGDebugUI
 import SGSimpleSettings
 import SGSettingsUI
 import SGStrings
+import SGHiddenChats // MARK: Swiftgram — hidden chats (H1)
+import SGHiddenAccounts // MARK: Swiftgram — hidden accounts (H2)
 import CountrySelectionUI
 //
 import Foundation
@@ -6667,6 +6669,18 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
     private let accountsAndPeers = Promise<((AccountContext, EnginePeer)?, [(AccountContext, EnginePeer, Int32)])>()
     private var accountsAndPeersValue: ((AccountContext, EnginePeer)?, [(AccountContext, EnginePeer, Int32)])?
     private var accountsAndPeersDisposable: Disposable?
+    // MARK: Swiftgram — hidden accounts (H2): refresh the account rows
+    // when a hide/unhide happens elsewhere (context menu, settings).
+    // Plain NotificationCenter, not Combine: the codebase observes
+    // through SwiftSignalKit/disposables. Token removed in deinit.
+    private var sgHiddenAccountsRefreshObserver: NSObjectProtocol?
+    // MARK: Swiftgram — hidden chats (H1): reveal handler + list data
+    // source. Both must be retained here for the life of the Settings
+    // screen: the handler holds the data source weakly, and the
+    // presented prompts capture the handler weakly, so a local would
+    // deallocate before the user taps anything.
+    private var sgHiddenChatListDataSource: SGHiddenChatListDataSource?
+    private var sgHiddenChatsRevealHandler: HiddenChatRevealHandler?
     
     private let activeSessionsContextAndCount = Promise<(ActiveSessionsContext, Int, WebSessionsContext)?>(nil)
 
@@ -6834,6 +6848,18 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
             |> deliverOnMainQueue).startStrict(next: { [weak self] value in
                 self?.accountsAndPeersValue = value
             })
+            // MARK: Swiftgram — hidden accounts (H2): re-run the account
+            // query when a hide/unhide happens. Re-setting the promise
+            // re-emits into `accountsAndPeersValue` and, via the
+            // `controllerNode.accountsAndPeers.set(...)` subscription in
+            // loadDisplayNode, into the Settings account rows. Root
+            // signals are NOT filtered; only this UI list is.
+            if self.isSettings {
+                self.sgHiddenAccountsRefreshObserver = NotificationCenter.default.addObserver(forName: SGHiddenAccounts.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                    guard let self else { return }
+                    self.accountsAndPeers.set(activeAccountsAndPeers(context: self.context))
+                }
+            }
             
             self.tabBarItemContextActionType = .always
             
@@ -6851,7 +6877,21 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
                 }
                 let (primary, other) = primaryAndOther
                 if let _ = primary, !other.isEmpty {
+                    // MARK: Swiftgram — hidden accounts (H2) / mute (H9):
+                    // badge sums must not count hidden accounts, and a
+                    // muted account contributes nothing to the tab badge
+                    // (the badge belongs to the visible account row, and
+                    // hidden accounts must not make it jump). The current
+                    // account can never be hidden, so only `other` needs
+                    // filtering here; the primary has no badge here.
+                    let hiddenIds = SGHiddenAccounts.shared.hiddenAccountIds
                     return other.reduce(into: 0, { (result, next) in
+                        if hiddenIds.contains(next.0.account.id.int64) {
+                            return
+                        }
+                        if SGHiddenAccounts.shared.isAccountMuted(next.0.account.id.int64) {
+                            return
+                        }
                         result += next.2
                     })
                 } else {
@@ -7102,6 +7142,10 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
         self.presentationDataDisposable?.dispose()
         self.accountsAndPeersDisposable?.dispose()
         self.tabBarItemDisposable?.dispose()
+        // MARK: Swiftgram — hidden accounts (H2)
+        if let observer = self.sgHiddenAccountsRefreshObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
     
     override public func loadDisplayNode() {
@@ -7412,13 +7456,30 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
         guard let (maybePrimary, other) = self.accountsAndPeersValue, let _ = maybePrimary else {
             return
         }
+        // MARK: Swiftgram — hidden accounts (H2): never double-tap
+        // into a hidden account. (The row itself is filtered in
+        // PeerInfoSettingsItems, but the double-tap path reads the raw
+        // `other` list.)
         for account in other {
+            if SGHiddenAccounts.shared.isAccountHidden(account.0.account.id.int64) {
+                continue
+            }
             self.controllerNode.switchToAccount(id: account.0.account.id)
             break
         }
     }
     
     override public func tabBarItemContextAction(sourceView: ContextExtractedContentContainingView, gesture: ContextGesture) {
+        // MARK: Swiftgram — hidden chats (H1), Worker 9 reveal: on the
+        // Settings tab, a long-press opens the hidden-chats passcode
+        // gate instead of the account menu — but only when a passcode is
+        // set or hidden chats exist. Otherwise the stock account menu
+        // (Add Account / quick-switch) is shown as before; intercepting
+        // unconditionally would kill it for every user. Returning true
+        // means the reveal consumed the gesture.
+        if self.isSettings, self.sgHandleHiddenChatsReveal() {
+            return
+        }
         guard let (maybePrimary, other) = self.accountsAndPeersValue, let primary = maybePrimary else {
             return
         }
@@ -7463,11 +7524,15 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
             f(.default)
         })))*/
         
-        if !other.isEmpty {
+        // MARK: Swiftgram — hidden accounts (H2): the separator and the
+        // per-account rows only count visible accounts; hidden ones must
+        // not appear in the quick-switch menu at all.
+        let sgVisibleOther = other.filter { !SGHiddenAccounts.shared.isAccountHidden($0.0.account.id.int64) }
+        if !sgVisibleOther.isEmpty {
             items.append(.separator)
         }
         
-        for account in other {
+        for account in sgVisibleOther {
             let id = account.0.account.id
             items.append(.custom(AccountPeerContextItem(context: self.context, account: account.0.account, peer: account.1, action: { [weak self] _, f in
                 guard let strongSelf = self else {
@@ -7833,6 +7898,13 @@ struct ClearPeerHistory {
 extension PeerInfoScreenImpl {
 
     public func tabBarItemContextActionRawUIView(sourceView: UIView, gesture: ContextGesture?) {
+        // MARK: Swiftgram — hidden chats (H1), Worker 9 reveal: same
+        // interception as tabBarItemContextAction — this is the header
+        // "…" path when the tab bar is hidden, a separate duplicated
+        // menu, not a delegate of the first.
+        if self.isSettings, self.sgHandleHiddenChatsReveal() {
+            return
+        }
         guard let (maybePrimary, other) = self.accountsAndPeersValue, let primary = maybePrimary else {
             return
         }
@@ -7871,11 +7943,14 @@ extension PeerInfoScreenImpl {
             f(.default)
         }), true))
         
-        if !other.isEmpty {
+        // MARK: Swiftgram — hidden accounts (H2): same quick-switch
+        // filter as tabBarItemContextAction.
+        let sgVisibleOther = other.filter { !SGHiddenAccounts.shared.isAccountHidden($0.0.account.id.int64) }
+        if !sgVisibleOther.isEmpty {
             items.append(.separator)
         }
         
-        for account in other {
+        for account in sgVisibleOther {
             let id = account.0.account.id
             items.append(.custom(AccountPeerContextItem(context: self.context, account: account.0.account, peer: account.1, action: { [weak self] _, f in
                 guard let strongSelf = self else {
@@ -7888,6 +7963,79 @@ extension PeerInfoScreenImpl {
         
         let controller = makeContextController(presentationData: presentationData, source: .reference(HeaderContextReferenceContentSource(controller: self, sourceView: sourceView)), items: .single(ContextController.Items(content: .list(items))), gesture: gesture)
         self.context.sharedContext.mainWindow?.presentInGlobalOverlay(controller)
+    }
+
+    // MARK: Swiftgram — hidden chats (H1), Worker 9 reveal.
+    // Shared by tabBarItemContextAction and
+    // tabBarItemContextActionRawUIView. Returns true when the gesture
+    // was consumed (the hidden-chats flow was started). Only
+    // intercepts on the Settings tab when a passcode is set or hidden
+    // chats exist; otherwise the caller falls through to the stock
+    // account menu. `HiddenChatPasscodeManager.hasPasscode` is a
+    // single global (one keychain record), not per-account.
+    // The handler + data source are retained as properties: the
+    // handler holds the data source weakly and the presented prompts
+    // capture the handler weakly, so locals would deallocate before
+    // the user taps anything.
+    private func sgHandleHiddenChatsReveal() -> Bool {
+        let accountId = self.context.account.id.int64
+        let passcodeManager = HiddenChatPasscodeManager.shared
+        let store = HiddenChatStore(accountId: accountId, cryptor: passcodeManager.cryptor)
+        guard passcodeManager.hasPasscode || !store.hiddenPeerIdSet().isEmpty else {
+            return false
+        }
+        if self.sgHiddenChatListDataSource == nil {
+            self.sgHiddenChatListDataSource = SGHiddenChatListDataSource(context: self.context, node: self.controllerNode, strings: self.presentationData.strings, displayOrder: self.presentationData.nameDisplayOrder)
+        }
+        if self.sgHiddenChatsRevealHandler == nil, let dataSource = self.sgHiddenChatListDataSource {
+            self.sgHiddenChatsRevealHandler = HiddenChatRevealHandler(store: store, listDataSource: dataSource)
+        }
+        guard let handler = self.sgHiddenChatsRevealHandler else {
+            return false
+        }
+        handler.handleSettingsTabLongPress(from: self)
+        return true
+    }
+}
+
+// MARK: Swiftgram — hidden chats (H1): host-side data source for the
+// hidden-chats list. Supplies display names (async via the engine, with
+// a per-row cache; a repost of the store change notification refreshes
+// the list rows) and opens the chat — dismissing the modal list
+// presenter first, then delegating to the node's stock openChat.
+private final class SGHiddenChatListDataSource: HiddenChatListDataSource {
+    private let context: AccountContext
+    private weak var node: PeerInfoScreenNode?
+    private let strings: PresentationStrings
+    private let displayOrder: PresentationPersonNameOrder
+    private var displayNameCache: [Int64: String] = [:]
+
+    init(context: AccountContext, node: PeerInfoScreenNode, strings: PresentationStrings, displayOrder: PresentationPersonNameOrder) {
+        self.context = context
+        self.node = node
+        self.strings = strings
+        self.displayOrder = displayOrder
+    }
+
+    func displayName(forPeerIdValue peerIdValue: Int64) -> String? {
+        if let cached = self.displayNameCache[peerIdValue] {
+            return cached
+        }
+        let _ = (self.context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: PeerId(peerIdValue)))
+        |> deliverOnMainQueue).start(next: { [weak self] peer in
+            guard let self, let peer else {
+                return
+            }
+            self.displayNameCache[peerIdValue] = peer.displayTitle(strings: self.strings, displayOrder: self.displayOrder)
+            NotificationCenter.default.post(name: HiddenChatStore.didChangeNotification, object: nil)
+        })
+        return nil
+    }
+
+    func openChat(peerIdValue: Int64, from presenter: UIViewController) {
+        presenter.dismiss(animated: true) { [weak self] in
+            self?.node?.openChat(peerId: PeerId(peerIdValue))
+        }
     }
 }
 

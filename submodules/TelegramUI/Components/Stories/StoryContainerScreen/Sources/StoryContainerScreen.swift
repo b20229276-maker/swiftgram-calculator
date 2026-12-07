@@ -1,6 +1,7 @@
 // MARK: Swiftgram
 import TelegramUIPreferences
 import SGSimpleSettings
+import SGStoryStealth
 
 import Foundation
 import UIKit
@@ -2184,7 +2185,7 @@ private final class StoryContainerScreenComponent: Component {
                             theme: environment.theme,
                             strings: environment.strings,
                             peer: component.content.stateValue?.slice?.peer,
-                            isInStealthMode: stealthModeTimeout != nil || SGSimpleSettings.shared.isStealthModeEnabled,
+                            isInStealthMode: stealthModeTimeout != nil || SGStoryStealthGate.isStoryStealthActive,
                             action: { [weak self] in
                                 self?.isDisplayingStoriesWarning = false
                                 if let view = self?.storiesWarning.view as? SGStoryWarningComponent.View {

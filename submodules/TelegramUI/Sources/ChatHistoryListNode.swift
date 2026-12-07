@@ -1,4 +1,5 @@
 import SGSimpleSettings // MARK: Swiftgram
+import SGGhostRead // MARK: Swiftgram — Ghost Mode secretly-read (G2)
 import Foundation
 import UIKit
 import SwiftSignalKit
@@ -1086,7 +1087,10 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
         
         self.messageMentionProcessingManager.process = { [weak self, weak context] messageIds in
             if let strongSelf = self {
-                if strongSelf.canReadHistoryValue {
+                // Ghost Mode G2: treat ghost like !canReadHistoryValue —
+                // do not call the view-tracker update; defer the ids into
+                // the scheduled set instead (P6 is the backstop for the drain).
+                if strongSelf.canReadHistoryValue && GhostReadGate.shouldSendMessageContentsRead() {
                     context?.account.viewTracker.updateMarkMentionsSeenForMessageIds(messageIds: Set(messageIds.map(\.messageId)))
                 } else {
                     strongSelf.messageIdsScheduledForMarkAsSeen.formUnion(messageIds.map(\.messageId))
@@ -1098,7 +1102,8 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
             guard let strongSelf = self else {
                 return
             }
-            if strongSelf.canReadHistoryValue && !strongSelf.suspendReadingReactions && !strongSelf.context.sharedContext.immediateExperimentalUISettings.skipReadHistory {
+            // Ghost Mode G2: same as mentions above.
+            if strongSelf.canReadHistoryValue && !strongSelf.suspendReadingReactions && !strongSelf.context.sharedContext.immediateExperimentalUISettings.skipReadHistory && GhostReadGate.shouldSendMessageContentsRead() {
                 strongSelf.context.account.viewTracker.updateMarkReactionsAndVotesSeenForMessageIds(messageIds: Set(messageIds.map(\.messageId)))
             } else {
                 strongSelf.messageIdsWithReactionsScheduledForMarkAsSeen.formUnion(messageIds.map(\.messageId))
@@ -2633,7 +2638,10 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
             if apply {
                 switch strongSelf.chatLocation {
                 case .peer, .replyThread:
-                    if !strongSelf.context.sharedContext.immediateExperimentalUISettings.skipReadHistory && !strongSelf.context.account.isSupportUser {
+                    // Ghost Mode G2: same shape as the established
+                    // skipReadHistory / isSupportUser global read
+                    // kill-switches in this exact spot.
+                    if !strongSelf.context.sharedContext.immediateExperimentalUISettings.skipReadHistory && !strongSelf.context.account.isSupportUser && GhostReadGate.shouldMarkRead() {
                         strongSelf.context.applyMaxReadIndex(for: strongSelf.chatLocation, contextHolder: strongSelf.chatLocationContextHolder, messageIndex: messageIndex)
                     }
                 case .customChatContents:
@@ -2659,7 +2667,11 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
     }
     
     private func attemptReadingMentions() {
-        if self.canReadHistoryValue && !self.suspendReadingReactions && !self.messageIdsScheduledForMarkAsSeen.isEmpty {
+        // Ghost Mode G2: the drain must also check the gate, or it would
+        // send the consume the moment any other canReadHistory flip happens
+        // while ghost is still on. While gated the ids stay in the
+        // scheduled set (P6 is the backstop).
+        if self.canReadHistoryValue && !self.suspendReadingReactions && GhostReadGate.shouldSendMessageContentsRead() && !self.messageIdsScheduledForMarkAsSeen.isEmpty {
             let messageIds = self.messageIdsScheduledForMarkAsSeen
             self.messageIdsScheduledForMarkAsSeen.removeAll()
             self.context.account.viewTracker.updateMarkMentionsSeenForMessageIds(messageIds: messageIds)
@@ -2720,7 +2732,11 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
     }
     
     private func attemptReadingReactions() {
-        if self.canReadHistoryValue && !self.suspendReadingReactions && !self.context.sharedContext.immediateExperimentalUISettings.skipReadHistory && !self.messageIdsWithReactionsScheduledForMarkAsSeen.isEmpty {
+        // Ghost Mode G2: same gate as attemptReadingMentions. The
+        // displayUnseenReactionAnimations call below is local-only (plays
+        // the animation) and is NOT gated — only the
+        // updateMarkReactionsAndVotesSeenForMessageIds call is.
+        if self.canReadHistoryValue && !self.suspendReadingReactions && !self.context.sharedContext.immediateExperimentalUISettings.skipReadHistory && GhostReadGate.shouldSendMessageContentsRead() && !self.messageIdsWithReactionsScheduledForMarkAsSeen.isEmpty {
             let messageIds = self.messageIdsWithReactionsScheduledForMarkAsSeen
             
             let _ = self.displayUnseenReactionAnimations(messageIds: Array(messageIds))
@@ -5064,7 +5080,14 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
                     self.interactiveReadActionDisposable = nil
                 }
             } else if self.interactiveReadActionDisposable == nil {
-                if !self.context.sharedContext.immediateExperimentalUISettings.skipReadHistory && !self.context.account.isSupportUser {
+                // Ghost Mode G2: do not install the store-message action
+                // while secretly-read is on — a message arriving in an open
+                // chat must stay unread server-side. Belt-and-braces: the
+                // P1 engine gate still stops the tick inside the action, so
+                // this is not load-bearing (and enabling ghost mid-chat only
+                // takes effect here on the next updateReadHistoryActions
+                // trigger; correctness in that window rests on P1).
+                if !self.context.sharedContext.immediateExperimentalUISettings.skipReadHistory && !self.context.account.isSupportUser && GhostReadGate.shouldMarkRead() {
                     if case let .peer(peerId) = self.chatLocation {
                         self.interactiveReadActionDisposable = self.context.engine.messages.installInteractiveReadMessagesAction(peerId: peerId, threadId: nil)
                     } else if case let .replyThread(replyThread) = self.chatLocation, (replyThread.isForumPost || replyThread.isMonoforumPost) {
@@ -5082,7 +5105,9 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
                 }
             } else if self.interactiveReadReactionsDisposable == nil {
                 if case let .peer(peerId) = self.chatLocation {
-                    if !self.context.sharedContext.immediateExperimentalUISettings.skipReadHistory {
+                    // Ghost Mode G2: do not install the reactions-read action
+                    // while secretly-read is on (same rationale as above).
+                    if !self.context.sharedContext.immediateExperimentalUISettings.skipReadHistory && GhostReadGate.shouldSendMessageContentsRead() {
                         let visibleMessageRange = self.visibleMessageRange
                         self.interactiveReadReactionsDisposable = context.engine.messages.installInteractiveReadReactionsAction(peerId: peerId, getVisibleRange: {
                             return visibleMessageRange.with { $0 }

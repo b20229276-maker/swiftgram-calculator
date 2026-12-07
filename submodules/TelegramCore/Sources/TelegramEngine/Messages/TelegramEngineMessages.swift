@@ -1,8 +1,43 @@
 import SGSimpleSettings // MARK: Swiftgram
+import SGStoryStealth // MARK: Swiftgram — story stealth (G5) + Hide Next Views (G6)
+import SGHiddenChats // MARK: Swiftgram — hidden chats (H1): chat-list / search filtering
 import Foundation
 import SwiftSignalKit
 import Postbox
 internal import TelegramApi
+
+// MARK: Swiftgram — hidden chats (H1, Worker 8).
+// Conformance for the chat-list filter: a chat-list item belongs to the
+// peer it renders (`Item.peer` is EngineRenderedPeer, ChatList.swift:284).
+extension EngineChatList.Item: HiddenChatDialogRepresentable {
+    public var hiddenChatPeerIdValue: Int64 {
+        return self.peer.peerId.toInt64()
+    }
+}
+
+// MARK: Swiftgram — hidden chats (H1, Worker 8).
+// Drops message-search rows that belong to a hidden chat (see
+// `searchMessages` above): a result row would leak the chat's existence,
+// title and a snippet. Also drops the matching read-state / thread-info
+// entries and reduces totalCount by the dropped rows.
+private func sgFilterHiddenMessages(result: SearchMessagesResult, state: SearchMessagesState, accountId: Int64) -> (SearchMessagesResult, SearchMessagesState) {
+    let hidden = HiddenChatStore(accountId: accountId).hiddenPeerIdSet()
+    guard !hidden.isEmpty else {
+        return (result, state)
+    }
+    let visibleMessages = result.messages.filter { !hidden.contains($0.id.peerId.toInt64()) }
+    let dropped = result.messages.count - visibleMessages.count
+    guard dropped > 0 else {
+        return (result, state)
+    }
+    return (SearchMessagesResult(
+        messages: visibleMessages,
+        readStates: result.readStates.filter { !hidden.contains($0.key.toInt64()) },
+        threadInfo: result.threadInfo.filter { !hidden.contains($0.key.peerId.toInt64()) },
+        totalCount: max(0, result.totalCount - Int32(dropped)),
+        completed: result.completed
+    ), state)
+}
 
 public enum EngineOutgoingMessageContent {
     case text(String, [MessageTextEntity])
@@ -219,6 +254,23 @@ public extension TelegramEngine {
                 return _internal_searchMessages(account: self.account, location: location, query: query, state: state, centerId: centerId, limit: limit, forceLocal: true)
             }
             //
+            // MARK: Swiftgram — hidden chats (H1, Worker 8): a message
+            // result inside a hidden chat would leak the chat's existence,
+            // title and a snippet, so those rows are dropped. In-chat
+            // search (.peer) is NOT filtered — the user is already inside
+            // that chat (they passed the gate to open it). `.general`
+            // (global) and `.sentMedia` are filtered. totalCount is
+            // reduced by the dropped rows so the visible count stays
+            // honest. This closes the global message-search entry point
+            // the W8 proposal left open (R3 §6 item 2).
+            |> map { result, state -> (SearchMessagesResult, SearchMessagesState) in
+                switch location {
+                case .peer:
+                    return (result, state)
+                case .general, .sentMedia:
+                    return sgFilterHiddenMessages(result: result, state: state, accountId: self.account.id.int64)
+                }
+            }
         }
         
         public func getSearchMessageCount(location: SearchMessagesLocation, query: String) -> Signal<Int?, NoError> {
@@ -227,6 +279,12 @@ public extension TelegramEngine {
         
         public func searchHashtagPosts(hashtag: String, state: SearchMessagesState?, limit: Int32 = 100) -> Signal<(SearchMessagesResult, SearchMessagesState), NoError> {
             return _internal_searchHashtagPosts(account: self.account, hashtag: hashtag, state: state, limit: limit)
+            // MARK: Swiftgram — hidden chats (H1): hashtag search is
+            // global, so rows inside a hidden chat are dropped (same rule
+            // as `searchMessages` above).
+            |> map { result, state -> (SearchMessagesResult, SearchMessagesState) in
+                return sgFilterHiddenMessages(result: result, state: state, accountId: self.account.id.int64)
+            }
         }
 
         public func downloadMessage(messageId: EngineMessage.Id) -> Signal<EngineMessage?, NoError> {
@@ -603,9 +661,31 @@ public extension TelegramEngine {
 
         public func chatList(group: EngineChatList.Group, count: Int) -> Signal<EngineChatList, NoError> {
             let accountPeerId = self.account.peerId
+            // MARK: Swiftgram — hidden chats (H1, Worker 8): hidden dialogs
+            // never reach any chat-list UI. The hidden set is read per
+            // emission so hide/unhide takes effect without relaunch;
+            // HiddenChatStore posts didChangeNotification so the list
+            // reloads. Filtering here is the single choke point for the
+            // main list, archive and folders. Page-truncation caveat:
+            // filtering consumes `count` slots — a page with hidden chats
+            // shows fewer than `count` rows. Acceptable (hidden chats are
+            // few); do not "fix" it by over-fetching inside this signal.
+            let hiddenStore = HiddenChatStore(accountId: self.account.id.int64)
             return self.account.postbox.tailChatListView(groupId: group._asGroup(), count: count, summaryComponents: ChatListEntrySummaryComponents())
             |> map { view -> EngineChatList in
-                return EngineChatList(view.0, accountPeerId: accountPeerId)
+                let list = EngineChatList(view.0, accountPeerId: accountPeerId)
+                // EngineChatList.items is `public let` (ChatList.swift:383),
+                // so the list is REBUILT through its public init, not
+                // mutated in place. Item peer accessor: `item.peer` is
+                // EngineRenderedPeer (ChatList.swift:284).
+                return EngineChatList(
+                    items: HiddenChatFilter.filteredDialogs(list.items, hidden: hiddenStore.hiddenPeerIdSet()),
+                    groupItems: list.groupItems,
+                    additionalItems: list.additionalItems,
+                    hasEarlier: list.hasEarlier,
+                    hasLater: list.hasLater,
+                    isLoading: list.isLoading
+                )
             }
         }
 
@@ -1807,8 +1887,18 @@ public extension TelegramEngine {
         }
         
         public func markStoryAsSeen(peerId: EnginePeer.Id, id: Int32, asPinned: Bool) -> Signal<Never, NoError> {
-            // MARK: Swiftgram
-            if SGSimpleSettings.shared.isStealthModeEnabled {
+            // MARK: Swiftgram — story stealth (G5) + Hide Next Views (G6).
+            // Permanent stealth (storyStealthMode && canUseStealthMode) OR
+            // Ghost Mode + running 25-minute timer. Either way the view is
+            // suppressed client-side: no readStories / incrementStoryViews
+            // is ever issued, and no stories.activateStealthMode call is
+            // made (that server call is Premium-only; this gate never uses it).
+            // Caveat (R3): the gate stops NEW view reports. A
+            // SynchronizeViewStories op enqueued BEFORE stealth was turned
+            // on still flushes — the state manager does not re-check the
+            // gate when it drains the operation log. Turning stealth on
+            // does not recall a view that was already queued.
+            if SGStoryStealthGate.shouldSuppressStoryViewReport {
                 return .never()
             }
             //

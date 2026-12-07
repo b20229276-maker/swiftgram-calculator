@@ -12,6 +12,13 @@ sgdeps = [
     "//Swiftgram/SGAPIWebSettings:SGAPIWebSettings",
     "//Swiftgram/SGAppGroupIdentifier:SGAppGroupIdentifier",
     "//Swiftgram/SGSimpleSettings:SGSimpleSettings",
+    "//Swiftgram/SGHiddenAccounts:SGHiddenAccounts", # MARK: Swiftgram — hidden accounts (H2)
+    "//Swiftgram/SGFavoriteMessages:SGFavoriteMessages", # MARK: Swiftgram — favourite messages (W13)
+    "//Swiftgram/SGProForward:SGProForward", # MARK: Swiftgram — Pro Forward / toast (W15)
+    "//Swiftgram/SGCalculatorGate:SGCalculatorGate",
+    "//Swiftgram/SGGhostOnline:SGGhostOnline",
+    "//Swiftgram/SGGhostRead:SGGhostRead",
+    "//Swiftgram/SGGhostTyping:SGGhostTyping",
     "//Swiftgram/SFSafariViewControllerPlus:SFSafariViewControllerPlus",
     "//Swiftgram/SGLogging:SGLogging",
     "//Swiftgram/SGStrings:SGStrings",

@@ -441,37 +441,8 @@ public final class SharedNotificationManager {
                 body = rawText
             }
             
-            if #available(iOS 10.0, *) {
-                let content = UNMutableNotificationContent()
-                if let title = title {
-                    content.title = title
-                }
-                content.body = body
-                content.sound = UNNotificationSound(named: UNNotificationSoundName(rawValue: "0.m4a"))
-                content.categoryIdentifier = "incomingCall"
-                content.userInfo = [:]
-                
-                let request = UNNotificationRequest(identifier: "call_\(notificationCall.internalId)", content: content, trigger: nil)
-                
-                let center = UNUserNotificationCenter.current()
-                Logger.shared.log("NotificationManager", "adding call \(notificationCall.internalId)")
-                center.add(request, withCompletionHandler: { error in
-                    if let error = error {
-                        Logger.shared.log("NotificationManager", "error adding call \(notificationCall.internalId), error: \(String(describing: error))")
-                    }
-                })
-                
-            } else {
-                let notification = UILocalNotification()
-                
-                notification.alertTitle = title
-                notification.alertBody = body
-                
-                notification.category = "incomingCall"
-                notification.userInfo = ["callId": String(describing: notificationCall.internalId)]
-                notification.soundName = "0.m4a"
-                self.application.presentLocalNotificationNow(notification)
-            }
+            // MARK: Swiftgram — notifications fully disabled: incoming-call local notifications are never posted.
+            // (CallKit still handles calls when integrated; this only removes the local banner/sound fallback.)
         }
     }
     

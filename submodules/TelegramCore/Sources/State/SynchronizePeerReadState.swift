@@ -2,6 +2,7 @@ import Foundation
 import Postbox
 internal import TelegramApi
 import SwiftSignalKit
+import SGGhostRead
 
 
 private enum PeerReadStateMarker: Equatable {
@@ -443,6 +444,28 @@ func synchronizePeerReadState(network: Network, postbox: Postbox, stateManager: 
         }
         var signal: Signal<Never, PeerReadStateValidationError> = .complete()
         if push {
+            // Ghost Mode G2 (SGGhostRead): do not push a queued read state
+            // while secretly-read is on. Fail with .retry — do NOT confirm
+            // the operation and do NOT complete silently. Per this
+            // subsystem's rule (State/CLAUDE.md: "nothing gives up on an
+            // error"), the operation stays persisted and the manager
+            // retries it; once ghost is off the push goes out and the read
+            // the user made before enabling ghost is delivered, late, not
+            // lost. Returning .complete() here would be wrong in both
+            // directions: the verify step would confirm the op as if pushed
+            // (read lost forever), and completing without confirm would spin
+            // the manager's restart loop with no backoff.
+            // R2 CORRECTION: the failure is DELAYED 60 s (SwiftSignalKit
+            // `delay` defers starting the inner signal, failure included),
+            // because the manager restarts a failed operation immediately
+            // with no backoff — an immediate .fail(.retry) would spin hot
+            // for as long as ghost stays on with a queued push. The
+            // operation stays "active" during the wait, so no second op
+            // for the same peer can start meanwhile.
+            if !GhostReadGate.shouldPushReadState() {
+                return Signal<Never, PeerReadStateValidationError>.fail(.retry)
+                    |> delay(60.0, queue: Queue.concurrentDefaultQueue())
+            }
             signal = signal
             |> then(pushPeerReadState(network: network, postbox: postbox, stateManager: stateManager, peerId: peerId, willValidate: validate))
         }

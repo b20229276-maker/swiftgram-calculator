@@ -3,6 +3,7 @@ import Postbox
 import SwiftSignalKit
 internal import TelegramApi
 import MtProtoKit
+import SGGhostRead
 
 
 public enum CallListViewType {
@@ -965,6 +966,10 @@ public final class AccountViewTracker {
     
     public func updateSeenLiveLocationForMessageIds(messageIds: Set<MessageId>) {
         self.queue.async { [self] in
+            // Ghost Mode G2: viewing a live location must not send
+            // readMessageContents. The location still displays (rendering
+            // is not gated); only the "seen" signal is suppressed.
+            guard GhostReadGate.shouldSendMessageContentsRead() else { return }
             var addedMessageIds: [MessageId] = []
             let timestamp = Int32(CFAbsoluteTimeGetCurrent())
             for messageId in messageIds {
@@ -1656,7 +1661,12 @@ public final class AccountViewTracker {
                     }
                     
                     transaction.replaceMessageTagSummary(peerId: peerId, threadId: threadId, tagMask: .unseenPersonalMessage, namespace: Namespaces.Message.Cloud, customTag: nil, count: 0, maxId: maxId)
-                    addSynchronizeMarkAllUnseenPersonalMessagesOperation(transaction: transaction, peerId: peerId, maxId: summary.range.maxId)
+                    // Ghost Mode G2: keep the local tag clearing above, gate
+                    // only the synchronize op — it is what sends
+                    // readMessageContents.
+                    if GhostReadGate.shouldSendMessageContentsRead() {
+                        addSynchronizeMarkAllUnseenPersonalMessagesOperation(transaction: transaction, peerId: peerId, maxId: summary.range.maxId)
+                    }
                 }
                 
                 return ids
@@ -1698,7 +1708,23 @@ public final class AccountViewTracker {
                                         return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: currentMessage.tags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: currentMessage.forwardInfo.flatMap(StoreMessageForwardInfo.init), authorId: currentMessage.author?.id, text: currentMessage.text, attributes: attributes, media: currentMessage.media))
                                     })
 
-                                    transaction.setPendingMessageAction(type: .consumeUnseenPersonalMessage, id: id, action: ConsumePersonalMessageAction())
+                                    // Ghost Mode G2: do not queue the consume
+                                    // action — it is sent as
+                                    // messages/channels.readMessageContents by
+                                    // ManagedConsumePersonalMessagesActions.
+                                    // Local pending marking stays. Caveat (R2):
+                                    // the attribute is left pending: true with
+                                    // no pending action, and a later non-ghost
+                                    // call for the same id is deduped by
+                                    // updatedSeenPersonalMessageIds, so the
+                                    // consume is never sent even after ghost
+                                    // is off — intended ghost semantics, but
+                                    // confirm on Mac that the pending: true +
+                                    // no-action state cannot wedge the tag
+                                    // summary.
+                                    if GhostReadGate.shouldSendMessageContentsRead() {
+                                        transaction.setPendingMessageAction(type: .consumeUnseenPersonalMessage, id: id, action: ConsumePersonalMessageAction())
+                                    }
                                 }
                             }
                         }
@@ -1749,7 +1775,11 @@ public final class AccountViewTracker {
                     }
                     
                     transaction.replaceMessageTagSummary(peerId: peerId, threadId: threadId, tagMask: .unseenReaction, namespace: Namespaces.Message.Cloud, customTag: nil, count: 0, maxId: maxId)
-                    addSynchronizeMarkAllUnseenReactionsOperation(transaction: transaction, peerId: peerId, maxId: summary.range.maxId, threadId: threadId)
+                    // Ghost Mode G2: keep the local tag clearing above, gate
+                    // only the synchronize op.
+                    if GhostReadGate.shouldSendMessageContentsRead() {
+                        addSynchronizeMarkAllUnseenReactionsOperation(transaction: transaction, peerId: peerId, maxId: summary.range.maxId, threadId: threadId)
+                    }
                 }
                 
                 if let summary = transaction.getMessageTagSummary(peerId: peerId, threadId: threadId, tagMask: .unseenPollVote, namespace: Namespaces.Message.Cloud, customTag: nil) {
@@ -1759,7 +1789,11 @@ public final class AccountViewTracker {
                     }
                     
                     transaction.replaceMessageTagSummary(peerId: peerId, threadId: threadId, tagMask: .unseenPollVote, namespace: Namespaces.Message.Cloud, customTag: nil, count: 0, maxId: maxId)
-                    addSynchronizeMarkAllUnseenPollVotesOperation(transaction: transaction, peerId: peerId, maxId: summary.range.maxId, threadId: threadId)
+                    // Ghost Mode G2: keep the local tag clearing above, gate
+                    // only the synchronize op.
+                    if GhostReadGate.shouldSendMessageContentsRead() {
+                        addSynchronizeMarkAllUnseenPollVotesOperation(transaction: transaction, peerId: peerId, maxId: summary.range.maxId, threadId: threadId)
+                    }
                 }
                 
                 return ids
@@ -1801,7 +1835,12 @@ public final class AccountViewTracker {
                                 })
 
                                 if transaction.getPendingMessageAction(type: .readReactionOrPollVote, id: id) == nil {
-                                    transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: id, action: ReadReactionAction())
+                                    // Ghost Mode G2: gate only the pending
+                                    // action; the local tag/attribute update
+                                    // above stays.
+                                    if GhostReadGate.shouldSendMessageContentsRead() {
+                                        transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: id, action: ReadReactionAction())
+                                    }
                                 }
                             }
                         }

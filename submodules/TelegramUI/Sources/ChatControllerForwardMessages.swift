@@ -1,4 +1,5 @@
 import Foundation
+import SGProForward // MARK: Swiftgram — Pro Forward (W15)
 import TelegramPresentationData
 import AccountContext
 import TelegramCore
@@ -24,6 +25,186 @@ extension ChatControllerImpl {
                 return lhs.id < rhs.id
             }
             self?.forwardMessages(forceHideNames: forceHideNames, messages: sortedMessages, options: options, resetCurrent: resetCurrent) // MARK: Swiftgram
+        })
+    }
+
+    // MARK: Swiftgram Pro Forward (W15)
+    /// One-tap Pro Forward: forwards with the sender name hidden, using the
+    /// stock `forceHideNames` path. Eligibility is stock's own rules, as
+    /// reproduced by `SGProForwardPlanner`; this method never strips names
+    /// stock would keep, and never commits a name-hidden forward for
+    /// `.needsPremium` (rich-text messages without Premium route to the
+    /// stock Premium paywall instead).
+    func forwardMessagesPro(messageIds: [EngineMessage.Id]) {
+        let _ = (self.context.engine.data.get(EngineDataMap(
+            messageIds.map(TelegramEngine.EngineData.Item.Messages.Message.init)
+        ))
+        |> deliverOnMainQueue).startStandalone(next: { [weak self] messages in
+            guard let self else {
+                return
+            }
+            let sortedMessages = messages.values.compactMap { $0?._asMessage() }.sorted { lhs, rhs in
+                return lhs.id < rhs.id
+            }
+            let settings = SGProForwardSettingsStore().load()
+            let accountPeerId = self.context.account.peerId
+            var hasNotOwnMessages = false
+            var hasOther = false
+            var hasPaid = false
+            var hasRichMessages = false
+            for message in sortedMessages {
+                if message.id.peerId == accountPeerId && message.forwardInfo == nil {
+                } else {
+                    hasNotOwnMessages = true
+                }
+                var isDice = false
+                for media in message.media {
+                    if media is TelegramMediaDice || media is TelegramMediaWidget {
+                        isDice = true
+                    } else if media is TelegramMediaPaidContent {
+                        hasPaid = true
+                    }
+                }
+                if !isDice {
+                    hasOther = true
+                }
+                if message.richText != nil {
+                    hasRichMessages = true
+                }
+            }
+            var isSecretChat = false
+            if case let .peer(peerId) = self.chatLocation, peerId.namespace == Namespaces.Peer.SecretChat {
+                isSecretChat = true
+            }
+            let flags = SGForwardedMessageFlags(
+                hasNotOwnMessages: hasNotOwnMessages,
+                hasOtherForwardableMessages: hasOther,
+                hasPaidContent: hasPaid,
+                isSecretChat: isSecretChat,
+                hasRichTextMessages: hasRichMessages,
+                isPremium: self.context.isPremium
+            )
+            switch SGProForwardPlanner.plan(flags: flags, settings: settings) {
+            case .ready(let hideNames):
+                self.forwardMessages(forceHideNames: hideNames, messageIds: messageIds)
+            case .cannotHideNames:
+                // Names cannot be hidden for this selection at all: fall
+                // back to the stock forward sheet so the user can forward
+                // with names. Do not present this as Pro Forward.
+                self.forwardMessages(messageIds: messageIds)
+            case .needsPremium:
+                // Rich-text sender names need Premium. Show the stock
+                // Premium paywall (same overlay shape as the
+                // `.premiumRequired` branch in `forwardMessages(messages:)`)
+                // and offer a plain forward — never a name-hidden one.
+                let presentationData = self.context.sharedContext.currentPresentationData.with { $0 }
+                let premiumConfiguration = PremiumConfiguration.with(appConfiguration: self.context.currentAppConfiguration.with { $0 })
+                let hasAction = !premiumConfiguration.isPremiumDisabled
+                self.present(UndoOverlayController(presentationData: presentationData, content: .premiumPaywall(title: nil, text: "Subscribe to [Telegram Premium]() to forward formatted messages without the sender's name.", customUndoText: hasAction ? presentationData.strings.Chat_ToastMessagingRestrictedToPremium_Action : nil, timeout: 5.0, linkAction: { _ in
+                }), elevatedLayout: false, animateInAsReplacement: true, action: { [weak self] action in
+                    guard let self else {
+                        return false
+                    }
+                    if case .undo = action {
+                        let premiumController = PremiumIntroScreen(context: self.context, source: .settings)
+                        self.push(premiumController)
+                    }
+                    return false
+                }), in: .current)
+                self.forwardMessages(messageIds: messageIds)
+            }
+        })
+    }
+
+    /// Direct forward to an already-chosen destination peer, without going
+    /// through peer selection a second time. The commit follows the
+    /// single-peer `peerSelected` path in `forwardMessages(messages:)`
+    /// (correlation ids, scheduled-divert check, `enqueueMessages`, forward
+    /// tooltip) — it does NOT duplicate the multi-peer commit closure.
+    /// NOTE (W15 fix): the multi-peer commit was NOT extracted — it is a
+    /// ~200-line nested closure carrying paid-stars charging, multi-peer
+    /// tooltips and reaction items. This single-peer commit therefore does
+    /// not replicate paid-stars charging; the Mac pass must verify
+    /// forwarding to a stars-charging destination.
+    func commitForwardDirectly(to peer: EnginePeer, messages: [EngineRawMessage], plan: SGProForwardPlan, settings: SGProForwardSettings) {
+        switch SGProForwardPlanner.directForwardStep(plan: plan, settings: settings) {
+        case .commitImmediately(let plan):
+            self.sgCommitDirectForward(to: peer, messages: messages, plan: plan)
+        case .confirmFirst(let plan):
+            let presentationData = self.presentationData
+            let alert = textAlertController(context: self.context, updatedPresentationData: self.updatedPresentationData, title: SGProForwardStrings.confirmDirectForwardTitle, text: SGProForwardStrings.proForwardSubtitle, actions: [
+                TextAlertAction(type: .genericAction, title: presentationData.strings.Common_Cancel, action: {}),
+                TextAlertAction(type: .defaultAction, title: SGProForwardStrings.confirmDirectForwardAction, action: { [weak self] in
+                    guard let self else {
+                        return
+                    }
+                    self.sgCommitDirectForward(to: peer, messages: messages, plan: plan)
+                })
+            ])
+            self.present(alert, in: .window(.root))
+        case .showPremium:
+            // Same stock Premium paywall as `forwardMessagesPro`
+            // `.needsPremium`: no commit, no confirm alert.
+            let presentationData = self.context.sharedContext.currentPresentationData.with { $0 }
+            let premiumConfiguration = PremiumConfiguration.with(appConfiguration: self.context.currentAppConfiguration.with { $0 })
+            let hasAction = !premiumConfiguration.isPremiumDisabled
+            self.present(UndoOverlayController(presentationData: presentationData, content: .premiumPaywall(title: nil, text: "Subscribe to [Telegram Premium]() to forward formatted messages without the sender's name.", customUndoText: hasAction ? presentationData.strings.Chat_ToastMessagingRestrictedToPremium_Action : nil, timeout: 5.0, linkAction: { _ in
+            }), elevatedLayout: false, animateInAsReplacement: true, action: { [weak self] action in
+                guard let self else {
+                    return false
+                }
+                if case .undo = action {
+                    let premiumController = PremiumIntroScreen(context: self.context, source: .settings)
+                    self.push(premiumController)
+                }
+                return false
+            }), in: .current)
+        case .unavailable:
+            // Button must not have been shown (see
+            // `SGProForwardPlanner.showsDirectForwardButton`); no-op.
+            break
+        }
+    }
+
+    private func sgCommitDirectForward(to peer: EnginePeer, messages: [EngineRawMessage], plan: SGProForwardPlan) {
+        self.updateChatPresentationInterfaceState(animated: false, interactive: true, { $0.updatedInterfaceState({ $0.withoutSelectionState() }).updatedSearch(nil) })
+        var mappedMessages: [EnqueueMessage] = []
+        for message in messages {
+            let correlationId = Int64.random(in: Int64.min ... Int64.max)
+            mappedMessages.append(.forward(source: message.id, threadId: nil, grouping: .auto, attributes: [ForwardOptionsMessageAttribute(hideNames: plan.hidesNames, hideCaptions: false)], correlationId: correlationId))
+        }
+        let _ = (self.shouldDivertMessagesToScheduled(targetPeer: peer, messages: mappedMessages)
+        |> deliverOnMainQueue).startStandalone(next: { [weak self] shouldDivert in
+            guard let self else {
+                return
+            }
+            var peerMessages = mappedMessages
+            if shouldDivert {
+                peerMessages = peerMessages.map { message -> EnqueueMessage in
+                    return message.withUpdatedAttributes { attributes in
+                        var attributes = attributes
+                        attributes.removeAll(where: { $0 is OutgoingScheduleInfoMessageAttribute })
+                        attributes.append(OutgoingScheduleInfoMessageAttribute(scheduleTime: Int32(Date().timeIntervalSince1970) + 10 * 24 * 60 * 60, repeatPeriod: nil))
+                        return attributes
+                    }
+                }
+            }
+            let _ = (enqueueMessages(account: self.context.account, peerId: peer.id, messages: peerMessages)
+            |> deliverOnMainQueue).startStandalone(next: { [weak self] _ in
+                guard let self else {
+                    return
+                }
+                let presentationData = self.context.sharedContext.currentPresentationData.with { $0 }
+                let savedMessages = peer.id == self.context.account.peerId
+                let text: String
+                if savedMessages {
+                    text = messages.count == 1 ? presentationData.strings.Conversation_ForwardTooltip_SavedMessages_One : presentationData.strings.Conversation_ForwardTooltip_SavedMessages_Many
+                } else {
+                    let peerName = peer.displayTitle(strings: presentationData.strings, displayOrder: presentationData.nameDisplayOrder).replacingOccurrences(of: "**", with: "")
+                    text = messages.count == 1 ? presentationData.strings.Conversation_ForwardTooltip_Chat_One(peerName).string : presentationData.strings.Conversation_ForwardTooltip_Chat_Many(peerName).string
+                }
+                self.present(UndoOverlayController(presentationData: presentationData, content: .forward(savedMessages: savedMessages, text: text), elevatedLayout: false, position: .bottom, animateInAsReplacement: true, action: { _ in return false }), in: .current)
+            })
         })
     }
 

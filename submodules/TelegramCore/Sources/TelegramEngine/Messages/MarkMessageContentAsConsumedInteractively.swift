@@ -2,6 +2,7 @@ import Foundation
 import Postbox
 internal import TelegramApi
 import SwiftSignalKit
+import SGGhostRead
 
 func _internal_markMessageContentAsConsumedInteractively(postbox: Postbox, messageId: MessageId) -> Signal<Void, NoError> {
     return postbox.transaction { transaction -> Void in
@@ -38,11 +39,23 @@ func _internal_markMessageContentAsConsumedInteractively(postbox: Postbox, messa
                                 }
                             }
                         } else {
-                            addSynchronizeConsumeMessageContentsOperation(transaction: transaction, messageIds: [message.id])
+                            // Ghost Mode G2: viewing view-once / consumable
+                            // content must not send messages.readMessageContents.
+                            // The LOCAL consumed marking above stays (the user
+                            // did view it; the local autoremove / autoclear
+                            // countdown still starts), only the synchronize
+                            // operation — the network send — is skipped.
+                            if GhostReadGate.shouldSendMessageContentsRead() {
+                                addSynchronizeConsumeMessageContentsOperation(transaction: transaction, messageIds: [message.id])
+                            }
                         }
                     }
                 } else if let attribute = updatedAttributes[i] as? ConsumablePersonalMentionMessageAttribute, !attribute.consumed {
-                    transaction.setPendingMessageAction(type: .consumeUnseenPersonalMessage, id: messageId, action: ConsumePersonalMessageAction())
+                    // Ghost Mode G2: same shape as P6-6A — gate only the
+                    // pending consume action; the local pending marking stays.
+                    if GhostReadGate.shouldSendMessageContentsRead() {
+                        transaction.setPendingMessageAction(type: .consumeUnseenPersonalMessage, id: messageId, action: ConsumePersonalMessageAction())
+                    }
                     updatedAttributes[i] = ConsumablePersonalMentionMessageAttribute(consumed: attribute.consumed, pending: true)
                 }
             }
@@ -141,7 +154,11 @@ func _internal_markReactionsOrPollVotesAsSeenInteractively(postbox: Postbox, mes
                     
                     if message.id.peerId.namespace == Namespaces.Peer.SecretChat {
                     } else {
-                        transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: messageId, action: ReadReactionAction())
+                        // Ghost Mode G2 (P7, same shape as P6-6C): gate only
+                        // the pending action; the local withAllSeen marking stays.
+                        if GhostReadGate.shouldSendMessageContentsRead() {
+                            transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: messageId, action: ReadReactionAction())
+                        }
                     }
                 }
             }
@@ -152,7 +169,10 @@ func _internal_markReactionsOrPollVotesAsSeenInteractively(postbox: Postbox, mes
                     
                     if message.id.peerId.namespace == Namespaces.Peer.SecretChat {
                     } else {
-                        transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: messageId, action: ReadReactionAction())
+                        // Ghost Mode G2 (P7, same shape as P6-6C).
+                        if GhostReadGate.shouldSendMessageContentsRead() {
+                            transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: messageId, action: ReadReactionAction())
+                        }
                     }
                 }
             }

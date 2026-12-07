@@ -3,6 +3,7 @@ import Postbox
 import SwiftSignalKit
 internal import TelegramApi
 import MtProtoKit
+import SGGhostTyping
 
 public struct PendingMessageStatus: Equatable {
     public struct Progress: Equatable {
@@ -1120,7 +1121,17 @@ public final class PendingMessageManager {
     
     private func addContextActivityIfNeeded(_ context: PendingMessageContext, peerId: PeerActivitySpace) {
         if let activityType = context.activityType {
-            context.activityDisposable.set(self.localInputActivityManager.acquireActivity(chatPeerId: peerId, peerId: self.accountPeerId, activity: activityType))
+            // Ghost Mode — Hide Typing (G4): "sending" (uploading photo /
+            // video / file / instant video) is part of "typing, sending,
+            // recording etc...". The upload itself and its progress UI are
+            // untouched — only the peer-visible uploading indicator is
+            // skipped. Disposal of activityDisposable elsewhere is never
+            // gated. Single-check form (no sgGhostKind mapping — the P0
+            // patch uses the same form; see
+            // w6-managed-local-input-activities.patch.txt).
+            if !GhostTypingGate.isHideTypingActive {
+                context.activityDisposable.set(self.localInputActivityManager.acquireActivity(chatPeerId: peerId, peerId: self.accountPeerId, activity: activityType))
+            }
         }
     }
     

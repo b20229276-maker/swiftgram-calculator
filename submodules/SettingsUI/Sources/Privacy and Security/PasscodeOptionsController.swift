@@ -15,6 +15,7 @@ import PresentationDataUtils
 import AccountContext
 import LocalAuth
 import PasscodeUI
+import SGPatternLock
 import TelegramStringFormatting
 import TelegramIntents
 import ContextUI
@@ -27,13 +28,50 @@ private final class PasscodeOptionsControllerArguments {
     let changePasscodeTimeout: () -> Void
     let changeTouchId: (Bool) -> Void
     let changeWalletProtection: (Bool, Bool) -> Void
-    
-    init(turnPasscodeOff: @escaping () -> Void, changePasscode: @escaping () -> Void, changePasscodeTimeout: @escaping () -> Void, changeTouchId: @escaping (Bool) -> Void, changeWalletProtection: @escaping (Bool, Bool) -> Void) {
+    /// Pattern lock (Worker 3 settings rows, H8): enroll/change the
+    /// app-lock pattern, and remove it. Both run under the settings
+    /// session (see `withSettingsSession` in `passcodeOptionsController`).
+    let changePatternLock: () -> Void
+    let removePatternLock: () -> Void
+
+    init(turnPasscodeOff: @escaping () -> Void, changePasscode: @escaping () -> Void, changePasscodeTimeout: @escaping () -> Void, changeTouchId: @escaping (Bool) -> Void, changeWalletProtection: @escaping (Bool, Bool) -> Void, changePatternLock: @escaping () -> Void, removePatternLock: @escaping () -> Void) {
         self.turnPasscodeOff = turnPasscodeOff
         self.changePasscode = changePasscode
         self.changePasscodeTimeout = changePasscodeTimeout
         self.changeTouchId = changeTouchId
         self.changeWalletProtection = changeWalletProtection
+        self.changePatternLock = changePatternLock
+        self.removePatternLock = removePatternLock
+    }
+}
+
+/// Hosts `PatternLockViewController` for enrollment/change/remove from
+/// the passcode screen. Retained by the `changePatternLock` /
+/// `removePatternLock` closures (via the local `patternLockDelegate`
+/// variable in `passcodeOptionsController`) until the pattern screen
+/// closes, then released. The delegate never unlocks anything itself:
+/// setup/change only report enrollment (the caller pops and refreshes);
+/// verify only reports authentication (the caller removes the pattern).
+private final class SGPatternLockSettingsDelegate: PatternLockViewControllerDelegate {
+    var onSetPattern: (() -> Void)?
+    var onCancel: (() -> Void)?
+    var onUnlock: (() -> Void)?
+    var onRequestPin: (() -> Void)?
+
+    func patternLockViewControllerDidUnlock(_ controller: PatternLockViewController) {
+        self.onUnlock?()
+    }
+
+    func patternLockViewControllerDidSetPattern(_ controller: PatternLockViewController) {
+        self.onSetPattern?()
+    }
+
+    func patternLockViewControllerDidCancel(_ controller: PatternLockViewController) {
+        self.onCancel?()
+    }
+
+    func patternLockViewControllerDidRequestPinUnlock(_ controller: PatternLockViewController) {
+        self.onRequestPin?()
     }
 }
 
@@ -48,6 +86,8 @@ public enum PasscodeOptionsEntryTag: ItemListItemTag, Equatable {
     case changePasscode
     case autolock
     case touchId
+    case patternLock
+    case patternLockRemove
    
     public func isEqual(to other: ItemListItemTag) -> Bool {
         if let other = other as? PasscodeOptionsEntryTag, self == other {
@@ -70,18 +110,22 @@ private enum PasscodeOptionsEntry: ItemListNodeEntry {
     case walletInfo(PresentationTheme, String)
     case autoLock(PresentationTheme, String, String)
     case touchId(PresentationTheme, String, Bool)
-    
+    // Pattern lock (H8, Worker 3 settings rows): the row shows the
+    // enrollment state; the remove row only exists while enrolled.
+    case patternLock(PresentationTheme, String, String)
+    case patternLockRemove(PresentationTheme, String)
+
     var section: ItemListSectionId {
         switch self {
             case .togglePasscode, .changePasscode, .settingInfo:
                 return PasscodeOptionsSection.setting.rawValue
-            case .telegramHeader, .autoLock, .touchId:
+            case .telegramHeader, .autoLock, .touchId, .patternLock, .patternLockRemove:
                 return PasscodeOptionsSection.options.rawValue
             case .walletHeader, .walletPasscode, .walletBiometrics, .walletInfo:
                 return PasscodeOptionsSection.wallet.rawValue
         }
     }
-    
+
     var stableId: Int32 {
         switch self {
             case .togglePasscode:
@@ -97,6 +141,8 @@ private enum PasscodeOptionsEntry: ItemListNodeEntry {
             case .walletPasscode: return 7
             case .walletBiometrics: return 8
             case .walletInfo: return 9
+            case .patternLock: return 10
+            case .patternLockRemove: return 11
         }
     }
     
@@ -148,6 +194,18 @@ private enum PasscodeOptionsEntry: ItemListNodeEntry {
                 } else {
                     return false
                 }
+            case let .patternLock(lhsTheme, lhsText, lhsValue):
+                if case let .patternLock(rhsTheme, rhsText, rhsValue) = rhs, lhsTheme === rhsTheme, lhsText == rhsText, lhsValue == rhsValue {
+                    return true
+                } else {
+                    return false
+                }
+            case let .patternLockRemove(lhsTheme, lhsText):
+                if case let .patternLockRemove(rhsTheme, rhsText) = rhs, lhsTheme === rhsTheme, lhsText == rhsText {
+                    return true
+                } else {
+                    return false
+                }
         }
     }
     
@@ -189,6 +247,14 @@ private enum PasscodeOptionsEntry: ItemListNodeEntry {
                 return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: title, value: value, sectionId: self.section, style: .blocks, updated: { value in
                     arguments.changeTouchId(value)
                 }, tag: PasscodeOptionsEntryTag.touchId)
+            case let .patternLock(_, title, value):
+                return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: title, label: value, sectionId: self.section, style: .blocks, action: {
+                    arguments.changePatternLock()
+                }, tag: PasscodeOptionsEntryTag.patternLock)
+            case let .patternLockRemove(_, title):
+                return ItemListActionItem(presentationData: presentationData, systemStyle: .glass, title: title, kind: .destructive, alignment: .natural, sectionId: self.section, style: .blocks, action: {
+                    arguments.removePatternLock()
+                }, tag: PasscodeOptionsEntryTag.patternLockRemove)
         }
     }
 }
@@ -199,6 +265,12 @@ private struct PasscodeOptionsControllerState: Equatable {
     var protectionUnavailable = true
     var canUseBiometrics = false
     var faceID = false
+    /// Bumped whenever the pattern-lock enrollment state changes, so the
+    /// entries rebuild (the pattern rows read
+    /// `PatternLockStore.isEnrolled()` in the entries builder, and the
+    /// signal only re-emits on a state change — setting an equal state
+    /// through the `ignoreRepeated` promise would not rebuild).
+    var patternLockRefreshGeneration: UInt64 = 0
 }
 
 private final class PasscodeOptionsListController: ItemListController {
@@ -294,6 +366,17 @@ private func passcodeOptionsControllerEntries(context: AccountContext, presentat
                         entries.append(.touchId(presentationData.theme, presentationData.strings.PasscodeSettings_UnlockWithFaceId, passcodeOptionsData.presentationSettings.enableBiometrics))
                 }
             }
+            // Pattern lock (H8, Worker 3 settings rows — w11-settings-rows).
+            // Shown only while the stock passcode lock is on: the pattern
+            // is defined by the APK copy as an *alternative to* the PIN,
+            // not a replacement for the lock (W11 Q2 default). Enrollment
+            // state is the Keychain record itself — no mirrored flag.
+            let patternEnrolled = PatternLockStore(scope: .appLock).isEnrolled()
+            entries.append(.patternLock(presentationData.theme, i18n("Settings.PatternLock", presentationData.strings.baseLanguageCode), patternEnrolled ? i18n("Settings.PatternLock.Enrolled", presentationData.strings.baseLanguageCode) : i18n("Settings.PatternLock.NotEnrolled", presentationData.strings.baseLanguageCode)))
+            entries.append(.settingInfo(presentationData.theme, PatternLockStrings.besidesPinCode))
+            if patternEnrolled {
+                entries.append(.patternLockRemove(presentationData.theme, i18n("Settings.PatternLock.Remove", presentationData.strings.baseLanguageCode)))
+            }
             if WalletConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 }).isAvailable {
                 entries.append(.walletHeader(presentationData.theme, presentationData.strings.PasscodeSettings_LockWallet.uppercased()))
                 let protectionEnabled = state.protection?.enabled == true
@@ -320,6 +403,11 @@ public func passcodeOptionsController(context: AccountContext, focusOnItemTag: P
     var presentControllerImpl: ((ViewController, ViewControllerPresentationArguments?) -> Void)?
     var presentInGlobalOverlayImpl: ((ViewController) -> Void)?
     var pushControllerImpl: ((ViewController) -> Void)?
+    /// Plain-UIKit push for `PatternLockViewController`: it is a
+    /// `UIViewController`, not a Telegram `ViewController`, so neither
+    /// `pushControllerImpl` nor `replaceTopController` accepts it. This
+    /// resolves to UIKit's `pushViewController(_:animated:)`.
+    var pushUIKitControllerImpl: ((UIViewController) -> Void)?
     var popControllerImpl: (() -> Void)?
     var findAutolockReferenceNode: (() -> ItemListDisclosureItemNode?)?
     var currentAutolockTimeout: Int32?
@@ -519,6 +607,15 @@ public func passcodeOptionsController(context: AccountContext, focusOnItemTag: P
         }
     }
 
+    // Pattern-lock host state (H8 settings rows). The delegate is
+    // retained here — not in the arguments object — so it outlives the
+    // push call and is released when the pattern screen closes.
+    var patternLockDelegate: SGPatternLockSettingsDelegate?
+    let refreshPatternLockRows: () -> Void = {
+        currentState.patternLockRefreshGeneration &+= 1
+        updateState()
+    }
+
     let arguments = PasscodeOptionsControllerArguments(turnPasscodeOff: {
         guard !sessionState.isUpdating else {
             return
@@ -689,6 +786,105 @@ public func passcodeOptionsController(context: AccountContext, focusOnItemTag: P
         })
     }, changeWalletProtection: { biometrics, enabled in
         changeWalletProtection(biometrics, enabled)
+    }, changePatternLock: {
+        // Enroll (no pattern yet) or change (current pattern verified
+        // first, inside the pattern screen) the app-lock pattern.
+        // Runs under the settings session, exactly like changePasscode:
+        // the current PIN is authenticated first, and the pattern screen
+        // is only pushed while that session is valid.
+        guard let operation = sessionState.beginOperation() else { return }
+        let finish: (Error?) -> Void = { error in
+            guard sessionState.accepts(operation: operation) else { return }
+            sessionState.finish(operation: operation)
+            updateState()
+            if let error, (error as? PasscodeError) != .cancelled { presentProtectionError() }
+        }
+        withSettingsSession(operation: operation, proceed: { _, authenticationController in
+            weak var patternController: PatternLockViewController?
+            let enrolled = PatternLockStore(scope: .appLock).isEnrolled()
+            let delegate = SGPatternLockSettingsDelegate()
+            patternLockDelegate = delegate
+            // Dismiss helper shared by the set/cancel paths: finish the
+            // operation, rebuild the rows (enrollment state changed),
+            // pop the pattern screen, release the delegate.
+            let dismissPattern: () -> Void = { [weak patternController] in
+                guard let patternController, patternController.navigationController?.topViewController === patternController else { return }
+                sessionState.finish(operation: operation)
+                updateState()
+                refreshPatternLockRows()
+                popControllerImpl?()
+                patternLockDelegate = nil
+            }
+            delegate.onSetPattern = { dismissPattern() }
+            delegate.onCancel = { dismissPattern() }
+            delegate.onUnlock = {}
+            delegate.onRequestPin = {}
+            let controller = PatternLockViewController(scope: .appLock, mode: enrolled ? .change : .setup)
+            controller.delegate = delegate
+            patternController = controller
+            if let authenticationController,
+               let navigation = authenticationController.navigationController as? NavigationController {
+                // Swap the auth screen for the pattern screen in one
+                // transition (the Telegram `replaceTopController` takes
+                // a `ViewController` and cannot accept this plain
+                // `UIViewController`).
+                navigation.setViewControllers(navigation.viewControllers.dropLast() + [controller], animated: true)
+            } else {
+                pushUIKitControllerImpl?(controller)
+            }
+        }, failed: finish)
+    }, removePatternLock: {
+        // Removal requires authentication: verify the current pattern
+        // first (failures count toward the pattern cooldown), then
+        // remove. Never call `removePattern()` from an unauthenticated
+        // tap — the store deliberately does not authenticate.
+        guard let operation = sessionState.beginOperation() else { return }
+        let finish: (Error?) -> Void = { error in
+            guard sessionState.accepts(operation: operation) else { return }
+            sessionState.finish(operation: operation)
+            updateState()
+            if let error, (error as? PasscodeError) != .cancelled { presentProtectionError() }
+        }
+        withSettingsSession(operation: operation, proceed: { _, authenticationController in
+            weak var patternController: PatternLockViewController?
+            let delegate = SGPatternLockSettingsDelegate()
+            patternLockDelegate = delegate
+            let dismissPattern: () -> Void = { [weak patternController] in
+                guard let patternController, patternController.navigationController?.topViewController === patternController else { return }
+                sessionState.finish(operation: operation)
+                updateState()
+                refreshPatternLockRows()
+                popControllerImpl?()
+                patternLockDelegate = nil
+            }
+            delegate.onUnlock = { [weak patternController] in
+                // Authenticated via the current pattern: remove it.
+                do {
+                    try PatternLockStore(scope: .appLock).removePattern()
+                } catch {
+                    // Keychain removal failed: leave the row as-is; the
+                    // user can retry. (Rare; surfaced here rather than
+                    // hidden so the Mac pass can check it.)
+                }
+                dismissPattern()
+            }
+            delegate.onCancel = { dismissPattern() }
+            delegate.onSetPattern = {}
+            delegate.onRequestPin = {}
+            // `allowsCancel: true` shows the cancel button (verify mode
+            // has none by default); `showsPinAlternative: false` — the
+            // user already authenticated with the PIN to get here, and
+            // there is no stock PIN-entry host wired for this screen.
+            let controller = PatternLockViewController(scope: .appLock, mode: .verify, allowsCancel: true, showsPinAlternative: false)
+            controller.delegate = delegate
+            patternController = controller
+            if let authenticationController,
+               let navigation = authenticationController.navigationController as? NavigationController {
+                navigation.setViewControllers(navigation.viewControllers.dropLast() + [controller], animated: true)
+            } else {
+                pushUIKitControllerImpl?(controller)
+            }
+        }, failed: finish)
     })
     
     let signal = combineLatest(context.sharedContext.presentationData, statePromise.get(), passcodeOptionsDataPromise.get()) |> deliverOnMainQueue
@@ -741,6 +937,9 @@ public func passcodeOptionsController(context: AccountContext, focusOnItemTag: P
     }
     pushControllerImpl = { [weak controller] c in
         (controller?.navigationController as? NavigationController)?.pushViewController(c)
+    }
+    pushUIKitControllerImpl = { [weak controller] c in
+        (controller?.navigationController as? NavigationController)?.pushViewController(c, animated: true)
     }
     popControllerImpl = { [weak controller] in
         let _ = (controller?.navigationController as? NavigationController)?.popViewController(animated: true)

@@ -262,27 +262,10 @@ private final class SpotlightDataContextImpl {
         self.accountManager = accountManager
         self.indexStorage = SpotlightIndexStorage(appBasePath: appBasePath, basePath: accountManager.basePath + "/spotlight")
         
-        self.listDisposable = (manageableSpotlightContacts(appBasePath: appBasePath, accounts: accounts
-        |> map { accounts in
-            return accounts.sorted(by: { $0.id < $1.id })
-        }
-        |> distinctUntilChanged(isEqual: { lhs, rhs in
-            if lhs.count != rhs.count {
-                return false
-            }
-            for i in 0 ..< lhs.count {
-                if lhs[i] !== rhs[i] {
-                    return false
-                }
-            }
-            return true
-        }))
-        |> deliverOn(self.queue)).startStrict(next: { [weak self] items in
-            guard let strongSelf = self else {
-                return
-            }
-            strongSelf.updateContacts(items: items)
-        })
+        // SG: no Spotlight indexing — contacts must never appear in iOS search
+        // outside the app. Purge any contacts indexed by an earlier version
+        // and never subscribe to the contact list, so nothing is ever indexed.
+        CSSearchableIndex.default().deleteSearchableItems(withDomainIdentifiers: ["telegram-contacts"], completionHandler: { _ in })
     }
     
     deinit {

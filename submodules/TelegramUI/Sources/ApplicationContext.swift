@@ -289,7 +289,11 @@ final class AuthorizedApplicationContext {
         
         self.inAppNotificationSettingsDisposable.set(((context.sharedContext.accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.inAppNotificationSettings])) |> deliverOnMainQueue).start(next: { [weak self] sharedData in
             if let strongSelf = self {
-                if let settings = sharedData.entries[ApplicationSpecificSharedDataKeys.inAppNotificationSettings]?.get(InAppNotificationSettings.self) {
+                if var settings = sharedData.entries[ApplicationSpecificSharedDataKeys.inAppNotificationSettings]?.get(InAppNotificationSettings.self) {
+                    // MARK: Swiftgram — notifications fully disabled: never play sounds, vibrate, or show in-app previews, whatever is stored.
+                    settings.playSounds = false
+                    settings.vibrate = false
+                    settings.displayPreviews = false
                     let previousSettings = strongSelf.inAppNotificationSettings
                     strongSelf.inAppNotificationSettings = settings
                     if let previousSettings = previousSettings, previousSettings.displayNameOnLockscreen != settings.displayNameOnLockscreen {

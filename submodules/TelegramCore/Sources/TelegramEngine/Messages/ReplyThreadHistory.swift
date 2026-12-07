@@ -2,6 +2,7 @@ import Foundation
 import Postbox
 import SwiftSignalKit
 internal import TelegramApi
+import SGGhostRead
 
 private struct DiscussionMessage {
     var messageId: MessageId
@@ -231,6 +232,14 @@ private class ReplyThreadHistoryContextImpl {
         let threadId = self.threadId
         
         if messageIndex.id.namespace != Namespaces.Message.Cloud {
+            return
+        }
+        // Ghost Mode G2 (SGGhostRead): a thread read is a read receipt too.
+        // Return before the local thread read state moves, so the thread
+        // stays unread locally AND server-side, exactly like a main chat
+        // under P1-1A. The readDiscussion / readSavedHistory sends at the
+        // end of this function are then unreachable while ghost is on.
+        guard GhostReadGate.shouldMarkRead() else {
             return
         }
 

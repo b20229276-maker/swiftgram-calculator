@@ -622,7 +622,8 @@ private func notificationsAndSoundsEntries(authorizationStatus: AccessType, warn
     entries.append(.reset(presentationData.theme, presentationData.strings.Notifications_ResetAllNotifications))
     entries.append(.resetNotice(presentationData.theme, presentationData.strings.Notifications_ResetAllNotificationsHelp))
     
-    return entries
+    // MARK: Swiftgram — notifications fully disabled: no permission row, no category/in-app/badge toggles are ever shown.
+    return [.permissionInfo(presentationData.theme, "Notifications Off", "Notifications are disabled in this version of the app.", false)]
 }
 
 public func notificationsAndSoundsController(context: AccountContext, exceptionsList: NotificationExceptionsList?, focusOnItemTag: NotificationsAndSoundsEntryTag? = nil) -> ViewController {
@@ -640,24 +641,8 @@ public func notificationsAndSoundsController(context: AccountContext, exceptions
     }, pushController: { controller in
         pushControllerImpl?(controller)
     }, soundSelectionDisposable: MetaDisposable(), authorizeNotifications: {
-        let _ = (DeviceAccess.authorizationStatus(applicationInForeground: context.sharedContext.applicationBindings.applicationInForeground, subject: .notifications)
-        |> take(1)
-        |> deliverOnMainQueue).start(next: { status in
-            switch status {
-                case .notDetermined:
-                    DeviceAccess.authorizeAccess(to: .notifications, registerForNotifications: { result in
-                        context.sharedContext.applicationBindings.registerForNotifications(result)
-                    })
-                case .denied, .restricted:
-                    context.sharedContext.applicationBindings.openSettings()
-                case .unreachable:
-                    ApplicationSpecificNotice.setPermissionWarning(accountManager: context.sharedContext.accountManager, permission: .notifications, value: Int32(Date().timeIntervalSince1970))
-                    context.sharedContext.applicationBindings.openSettings()
-                default:
-                    break
-            }
-        })
-    }, suppressWarning: {
+        // MARK: Swiftgram — notifications fully disabled: never authorize.
+        }, suppressWarning: {
         let presentationData = context.sharedContext.currentPresentationData.with { $0 }
         presentControllerImpl?(textAlertController(context: context, title: presentationData.strings.Notifications_PermissionsSuppressWarningTitle, text: presentationData.strings.Notifications_PermissionsSuppressWarningText, actions: [TextAlertAction(type: .genericAction, title: presentationData.strings.Notifications_PermissionsKeepDisabled, action: {
             ApplicationSpecificNotice.setPermissionWarning(accountManager: context.sharedContext.accountManager, permission: .notifications, value: Int32(Date().timeIntervalSince1970))

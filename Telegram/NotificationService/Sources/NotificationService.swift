@@ -1,4 +1,6 @@
 import SGAppGroupIdentifier // MARK: Swiftgram
+import SGHiddenChats // MARK: Swiftgram — hidden chats (H6)
+import SGHiddenAccounts // MARK: Swiftgram — hidden accounts (H2/H9)
 import Foundation
 import PasscodeCore
 import UserNotifications
@@ -43,6 +45,15 @@ private var sgMentionAndReplyActionExceptions: [String: String] {
 private var sgHideAccountInNotifications: Bool {
     return groupUserDefaults?.bool(forKey: "hideAccountInNotifications") ?? false
 }
+// MARK: Swiftgram — hidden chats (H6): the generic notification title is
+// the app display name, never the chat or sender name. The extension
+// bundle's own CFBundleDisplayName is "NotificationService", so it cannot
+// be read from Bundle.main — this must match APP_NAME (the app display
+// name, currently الحاسبة; see Config-Fork.xcconfig / Telegram/BUILD).
+// "New message" is hardcoded English here; localisation is a follow-up
+// (same as Worker 9's hardcoded-English strings).
+private let sgHiddenChatGenericTitle = "الحاسبة"
+private let sgHiddenChatGenericBody = "New message"
 //
 
 private let queue = Queue()
@@ -548,6 +559,10 @@ private struct NotificationContent: CustomStringConvertible {
     var isMentionOrReply: Bool
     var isPinned: Bool = false
     let chatId: Int64?
+    // MARK: Swiftgram — hidden chats (H6): the account this notification
+    // was delivered to (recordId.int64 at the construction sites). Needed
+    // because the hidden set is per-account (`sgHiddenChats.<accountId>`).
+    let accountId: Int64?
     let sgStatus: SGStatus
     //
 
@@ -563,12 +578,13 @@ private struct NotificationContent: CustomStringConvertible {
     
     var isLockedMessage: String?
     
-    init(sgStatus: SGStatus, isLockedMessage: String?, isEmpty: Bool = false, isMentionOrReply: Bool = false, chatId: Int64? = nil) { // MARK: Swiftgram
+    init(sgStatus: SGStatus, isLockedMessage: String?, isEmpty: Bool = false, isMentionOrReply: Bool = false, chatId: Int64? = nil, accountId: Int64? = nil) { // MARK: Swiftgram
         self.sgStatus = sgStatus // MARK: Swiftgram
         self.isLockedMessage = isLockedMessage
         self.isEmpty = isEmpty // MARK: Swiftgram
         self.isMentionOrReply = isMentionOrReply // MARK: Swiftgram
         self.chatId = chatId // MARK: Swiftgram
+        self.accountId = accountId // MARK: Swiftgram
     }
 
     var description: String {
@@ -666,6 +682,27 @@ private struct NotificationContent: CustomStringConvertible {
             return UNNotificationContent()
         }
         //
+        // MARK: Swiftgram — hidden chats (H6): a hidden chat's notification
+        // is shown, but with NO message details — no sender name, chat
+        // title, body, media description, subtitle, donated intent,
+        // thread identifier, category or avatar naming the chat. This
+        // branch returns before any of that is set, so the H6 rule wins
+        // over the pinned / mention / locked-message variants. No badge is
+        // set either (a badge jump on hidden-chat activity would leak the
+        // chat's existence), and no sound is attached. Empty
+        // notifications (isEmpty) keep their existing path. Tapping a
+        // generic notification must not deep-link past the passcode gate —
+        // the tap target is the main list (Worker 9's navigation
+        // decision). The peer id is `chatId` (payload `chat_id`); the
+        // account id was threaded through the construction sites above
+        // because the hidden set is per-account.
+        if !self.isEmpty, let chatId = self.chatId, let accountId = self.accountId,
+           HiddenChatFilter.notificationContentRule(peerIdValue: chatId, store: HiddenChatStore(accountId: accountId)) == .genericOnly {
+            let generic = HiddenChatFilter.genericNotificationContent(appName: sgHiddenChatGenericTitle, newMessageText: sgHiddenChatGenericBody)
+            content.title = generic.title
+            content.body = generic.body
+            return content
+        }
 
         let names = NotificationNames(title: self.title, senderName: self.sender?.name, silent: self.silent || self.forceIsSilent, recipientAccountName: self.recipientAccountName) // MARK: Swiftgram
 
@@ -759,9 +796,7 @@ private struct NotificationContent: CustomStringConvertible {
             if self.isLockedMessage == nil, let sender = self.sender, let donatedSenderName = names.donatedSenderName, let displayedSenderName = names.displayedSenderName {
                 let donatedIntent = self.incomingMessageIntent(sender: sender, senderName: donatedSenderName, groupName: donatedSenderName, body: content.body)
 
-                let interaction = INInteraction(intent: donatedIntent, response: nil)
-                interaction.direction = .incoming
-                interaction.donate(completion: nil)
+                // MARK: Swiftgram — notifications fully disabled: never donate the intent to Siri (would leak sender/chat outside the app).
 
                 // The system draws the notification from the intent it is updated from, not the
                 // donated one, so only the drawn copy names the recipient account. The title is
@@ -1012,6 +1047,22 @@ private final class NotificationServiceHandler {
                 return
             }
 
+            // MARK: Swiftgram — hidden accounts (H2) / mute (H9): never
+            // deliver a push for a hidden or muted account. Suppress
+            // BEFORE any content is built: a banner with the account name
+            // stripped (sgHideAccountInNotifications) still reveals the
+            // account's existence. `recordId` is the notification's
+            // account (resolved in the `outer:` loop above from the
+            // matching notificationEncryptionKeyId); `recordId.int64` is
+            // its raw AccountRecordId. Empty content + completed() mirrors
+            // the existing no-stateManager paths in this file.
+            if SGHiddenAccounts.shared.shouldSuppressNotification(forAccountId: recordId.int64) {
+                let content = NotificationContent(sgStatus: sgStatus, isLockedMessage: nil, isEmpty: true)
+                updateCurrentContent(content)
+                completed()
+                return
+            }
+
             let _ = (standaloneStateManager(
                 accountManager: strongSelf.accountManager,
                 networkArguments: networkArguments,
@@ -1238,7 +1289,7 @@ private final class NotificationServiceHandler {
                             action = .logout
                         case "MESSAGE_MUTED":
                             if let peerId = peerId {
-                                action = .poll(peerId: peerId, content: NotificationContent(sgStatus: sgStatus, isLockedMessage: nil, isEmpty: true, isMentionOrReply: isMentionOrReply, chatId: chatId), messageId: nil, reportDelivery: false, enableInlineEmoji: false) // MARK: Swiftgram
+                                action = .poll(peerId: peerId, content: NotificationContent(sgStatus: sgStatus, isLockedMessage: nil, isEmpty: true, isMentionOrReply: isMentionOrReply, chatId: chatId, accountId: recordId.int64), messageId: nil, reportDelivery: false, enableInlineEmoji: false) // MARK: Swiftgram
                             }
                         case "MESSAGE_DELETED":
                             if let peerId = peerId {
@@ -1289,7 +1340,7 @@ private final class NotificationServiceHandler {
                         }
                     } else {
                         if let aps = payloadJson["aps"] as? [String: Any], var peerId = peerId {
-                            var content: NotificationContent = NotificationContent(sgStatus: sgStatus, isLockedMessage: isLockedMessage, isMentionOrReply: isMentionOrReply, chatId: chatId) // MARK: Swiftgram
+                            var content: NotificationContent = NotificationContent(sgStatus: sgStatus, isLockedMessage: isLockedMessage, isMentionOrReply: isMentionOrReply, chatId: chatId, accountId: recordId.int64) // MARK: Swiftgram
                             content.recipientAccountName = recipientAccountName
                             if let alert = aps["alert"] as? [String: Any] {
                                 if let topicTitleValue = payloadJson["topic_title"] as? String {
@@ -2081,7 +2132,7 @@ private final class NotificationServiceHandler {
                                                 Logger.shared.log("NotificationService \(episode)", "Updating content to \(content)")
 
                                                 if wasDisplayed {
-                                                    content = NotificationContent(sgStatus: sgStatus, isLockedMessage: nil, isMentionOrReply: isMentionOrReply, chatId: chatId) // MARK: Swiftgram
+                                                    content = NotificationContent(sgStatus: sgStatus, isLockedMessage: nil, isMentionOrReply: isMentionOrReply, chatId: chatId, accountId: recordId.int64) // MARK: Swiftgram
                                                     Logger.shared.log("NotificationService \(episode)", "Was already displayed, skipping content")
                                                 } else if let messageId {
                                                     let _ = (stateManager.postbox.transaction { transaction -> Void in
@@ -2193,7 +2244,7 @@ private final class NotificationServiceHandler {
                                                         case let .idBased(maxIncomingReadId, _, _, _, _):
                                                             if maxIncomingReadId >= messageId.id {
                                                                 Logger.shared.log("NotificationService \(episode)", "maxIncomingReadId: \(maxIncomingReadId), messageId: \(messageId.id), skipping")
-                                                                content = NotificationContent(sgStatus: sgStatus, isLockedMessage: nil, isMentionOrReply: isMentionOrReply, chatId: chatId) // MARK: Swiftgram
+                                                                content = NotificationContent(sgStatus: sgStatus, isLockedMessage: nil, isMentionOrReply: isMentionOrReply, chatId: chatId, accountId: recordId.int64) // MARK: Swiftgram
                                                             } else {
                                                                 Logger.shared.log("NotificationService \(episode)", "maxIncomingReadId: \(maxIncomingReadId), messageId: \(messageId.id), not skipping")
                                                             }
@@ -2848,74 +2899,32 @@ final class NotificationService: UNNotificationServiceExtension {
     //
     
     override func didReceive(_ request: UNNotificationRequest, withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
-        let episode = String(UInt32.random(in: 0 ..< UInt32.max), radix: 16)
-        self.episode = episode
-        
-        self.initialContent = request.content
-        self.contentHandler = contentHandler
-
-        self.impl = nil
-
-        let content = self.content
-
-        self.impl = QueueLocalObject(queue: queue, generate: { [weak self] in
-            return BoxedNotificationServiceHandler(value: NotificationServiceHandler(
-                queue: queue,
-                episode: episode,
-                updateCurrentContent: { value in
-                    let _ = content.swap(value)
-                },
-                completed: {
-                    guard let strongSelf = self else {
-                        return
-                    }
-                    strongSelf.impl = nil
-
-                    if let contentHandler = strongSelf.contentHandler {
-                        Logger.shared.log("NotificationService \(episode)", "Complete handling notification")
-                        
-                        strongSelf.contentHandler = nil
-                        
-                        if let content = content.with({ $0 }) {
-                            strongSelf.removeEmptyNotificationsOnce() // MARK: Swiftgram
-                            contentHandler(content.generate())
-                            // MARK: Swiftgram
-                            if content.isEmpty {
-                                strongSelf.removeEmptyNotifications()
-                            }
-                            //
-                        } else if let initialContent = strongSelf.initialContent {
-                            contentHandler(initialContent)
-                        }
-                    } else {
-                        Logger.shared.log("NotificationService \(episode)", "Attempted to repeatedly complete handling notification")
-                    }
-                },
-                requestIdentifier: request.identifier,
-                payload: request.content.userInfo
-            ))
-        })
+        // MARK: Swiftgram — notifications fully disabled: never present any notification content. A stale server-side token
+        // could still route a push here; it is answered with silent, empty content (no
+        // title, no body, no sound, badge 0) and no decryption, polling or network work.
+        let content = UNMutableNotificationContent()
+        content.title = ""
+        content.body = ""
+        content.badge = 0
+        content.sound = nil
+        contentHandler(content)
     }
+
     
     override func serviceExtensionTimeWillExpire() {
-        // Releasing impl deallocates the handler on its queue, which disposes the in-flight
-        // poll (getDifference/state replay) and drops the keep-alive network connection.
-        // Without this, that work keeps running after the system takes back control and
-        // continues to consume CPU for as long as the extension process stays alive.
+        // MARK: Swiftgram — notifications fully disabled: on expiry, also answer with silent, empty content — never the original content.
         self.impl = nil
-
         if let contentHandler = self.contentHandler {
             self.contentHandler = nil
-            
-            Logger.shared.log("NotificationService \(self.episode ?? "???")", "Completing due to serviceExtensionTimeWillExpire")
-            
-            if let content = self.content.with({ $0 }) {
-                contentHandler(content.generate())
-            } else if let initialContent = self.initialContent {
-                contentHandler(initialContent)
-            }
+            let content = UNMutableNotificationContent()
+            content.title = ""
+            content.body = ""
+            content.badge = 0
+            content.sound = nil
+            contentHandler(content)
         }
     }
+
 }
 
 typealias CMJImage = UIImage

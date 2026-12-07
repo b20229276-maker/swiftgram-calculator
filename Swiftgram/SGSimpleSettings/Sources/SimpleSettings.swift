@@ -28,6 +28,27 @@ public class SGSimpleSettings {
             defaults.set(self.sendLargePhotos, forKey: Keys.sendLargePhotos.rawValue)
             defaults.set(self.outgoingPhotoQuality, forKey: Keys.outgoingPhotoQuality.rawValue)
         }
+        // Ghost Mode flags (G-A): mirror to the app-group suite so extension
+        // processes (Siri intents, notification service) see them. One-time
+        // migration, main-app only (an extension's .standard is its own):
+        // if the group suite has no explicit value for a key, copy the
+        // standard value over; then REMOVE the standard keys. The removal is
+        // REQUIRED, not cleanup: GhostReadGate OR-reads both stores, so a
+        // stale standard `true` left behind would pin the gate closed forever
+        // even after the user turns ghost off in the group suite. The flag is
+        // only set once the group suite was reachable, so a launch without
+        // it retries the migration instead of skipping it forever.
+        let ghostMigrationKey = "migrated_ghostFlagsToAppGroup"
+        if !Bundle.main.bundlePath.hasSuffix(".appex"), !UserDefaults.standard.bool(forKey: ghostMigrationKey), let groupUserDefaults = UserDefaults(suiteName: APP_GROUP_IDENTIFIER) {
+            for key in [Keys.ghostModeEnabled, Keys.ghostSecretlyRead, Keys.ghostHideOnlineStatus, Keys.ghostHideTyping] {
+                if groupUserDefaults.object(forKey: key.rawValue) == nil {
+                    groupUserDefaults.set(UserDefaults.standard.bool(forKey: key.rawValue), forKey: key.rawValue)
+                }
+                UserDefaults.standard.removeObject(forKey: key.rawValue)
+            }
+            UserDefaults.standard.set(true, forKey: ghostMigrationKey)
+            SGLogger.shared.log("SGSimpleSettings", "Migrated ghost flags to app-group suite.")
+        }
         let showRepostToStoryMigrationKey = "migrated_\(Keys.showRepostToStory.rawValue)"
         if let groupUserDefaults = UserDefaults(suiteName: APP_GROUP_IDENTIFIER) {
             if !groupUserDefaults.bool(forKey: showRepostToStoryMigrationKey) {
@@ -111,6 +132,10 @@ public class SGSimpleSettings {
         case outgoingPhotoQuality
         case storyStealthMode
         case canUseStealthMode
+        case ghostModeEnabled
+        case ghostSecretlyRead
+        case ghostHideOnlineStatus
+        case ghostHideTyping
         case disableSwipeToRecordStory
         case quickTranslateButton
         case outgoingLanguageTranslation
@@ -122,6 +147,32 @@ public class SGSimpleSettings {
         case contextShowRestrict
         // case contextShowBan
         case contextShowHideForwardName
+        // MARK: Swiftgram Folder Tabs (W14)
+        case folderTabsShowOnBottom
+        case folderTabsStyle
+        case folderTabsSortOrder
+        case folderTabsCustomOrder
+        case folderTabsHideTabs
+        case folderTabsHideOnScroll
+        case folderTabsChangeOnSwipe
+        case folderTabsInfiniteSwipe
+        case folderTabsMergeGroupsAndSupergroups
+        case folderTabsHeight
+        // MARK: Swiftgram Download Manager (W14)
+        case downloadSortOrder
+        case downloadListFilter
+        // MARK: Swiftgram Pro Forward + Toast (W15)
+        case proForwardHideNamesDefault
+        case proForwardShowDirectButton
+        case proForwardConfirmDirect
+        case toastBannerPosition
+        case toastBannerMargin
+        case toastBannerPaddingHorizontal
+        case toastBannerPaddingVertical
+        case toastBannerTextSize
+        case toastBannerType
+        case toastBannerTimeoutSeconds
+        case unreadCountOnlyUnmuted
         case contextShowReport
         case contextShowReply
         case contextShowPin
@@ -274,6 +325,10 @@ public class SGSimpleSettings {
         Keys.outgoingPhotoQuality.rawValue: 70,
         Keys.storyStealthMode.rawValue: false,
         Keys.canUseStealthMode.rawValue: true,
+        Keys.ghostModeEnabled.rawValue: false,
+        Keys.ghostSecretlyRead.rawValue: false,
+        Keys.ghostHideOnlineStatus.rawValue: false,
+        Keys.ghostHideTyping.rawValue: false,
         Keys.disableSwipeToRecordStory.rawValue: false,
         Keys.quickTranslateButton.rawValue: false,
         Keys.outgoingLanguageTranslation.rawValue: [:],
@@ -284,6 +339,32 @@ public class SGSimpleSettings {
         Keys.contextShowRestrict.rawValue: true,
         // Keys.contextShowBan.rawValue: true,
         Keys.contextShowHideForwardName.rawValue: true,
+        // MARK: Swiftgram Folder Tabs (W14) — defaults = stock behaviour
+        Keys.folderTabsShowOnBottom.rawValue: false,
+        Keys.folderTabsStyle.rawValue: "text",
+        Keys.folderTabsSortOrder.rawValue: "folderOrder",
+        Keys.folderTabsCustomOrder.rawValue: [] as [String],
+        Keys.folderTabsHideTabs.rawValue: false,
+        Keys.folderTabsHideOnScroll.rawValue: false,
+        Keys.folderTabsChangeOnSwipe.rawValue: true,
+        Keys.folderTabsInfiniteSwipe.rawValue: false,
+        Keys.folderTabsMergeGroupsAndSupergroups.rawValue: false,
+        Keys.folderTabsHeight.rawValue: 44.0,
+        // MARK: Swiftgram Download Manager (W14)
+        Keys.downloadSortOrder.rawValue: "dateDescending",
+        Keys.downloadListFilter.rawValue: "all",
+        // MARK: Swiftgram Pro Forward + Toast (W15)
+        Keys.proForwardHideNamesDefault.rawValue: true,
+        Keys.proForwardShowDirectButton.rawValue: true,
+        Keys.proForwardConfirmDirect.rawValue: true,
+        Keys.toastBannerPosition.rawValue: "bottom",
+        Keys.toastBannerMargin.rawValue: 16.0,
+        Keys.toastBannerPaddingHorizontal.rawValue: 16.0,
+        Keys.toastBannerPaddingVertical.rawValue: 12.0,
+        Keys.toastBannerTextSize.rawValue: 15.0,
+        Keys.toastBannerType.rawValue: "info",
+        Keys.toastBannerTimeoutSeconds.rawValue: 3.0,
+        Keys.unreadCountOnlyUnmuted.rawValue: true,
         Keys.contextShowReport.rawValue: true,
         Keys.contextShowReply.rawValue: true,
         Keys.contextShowPin.rawValue: true,
@@ -414,7 +495,31 @@ public class SGSimpleSettings {
     public var storyStealthMode: Bool
     
     @UserDefault(key: Keys.canUseStealthMode.rawValue)
-    public var canUseStealthMode: Bool    
+    public var canUseStealthMode: Bool
+
+    // Ghost Mode (Android TurboTel/KRGram port, G1–G4). Global, not per-account.
+    // Stored in the app-group suite (G-A, following the hideAccountInNotifications
+    // precedent) so extension processes — Siri intents, notification service —
+    // see the same flags: GhostReadGate OR-reads both stores, and the gating
+    // code in those processes must not read `false` for a flag the user turned
+    // on in the app. A one-time migration in migrate() copies any standard
+    // values to the group suite and then removes the standard keys (a stale
+    // standard `true` would otherwise pin the gate closed forever). The three
+    // sub-toggles keep their stored value while the master switch is off, so
+    // re-enabling Ghost Mode restores the previous sub-choices; gating code
+    // must read the effective values below (master && sub), not the raw
+    // sub-toggles.
+    @UserDefault(key: Keys.ghostModeEnabled.rawValue, userDefaults: UserDefaults(suiteName: APP_GROUP_IDENTIFIER) ?? .standard)
+    public var ghostModeEnabled: Bool
+
+    @UserDefault(key: Keys.ghostSecretlyRead.rawValue, userDefaults: UserDefaults(suiteName: APP_GROUP_IDENTIFIER) ?? .standard)
+    public var ghostSecretlyRead: Bool
+
+    @UserDefault(key: Keys.ghostHideOnlineStatus.rawValue, userDefaults: UserDefaults(suiteName: APP_GROUP_IDENTIFIER) ?? .standard)
+    public var ghostHideOnlineStatus: Bool
+
+    @UserDefault(key: Keys.ghostHideTyping.rawValue, userDefaults: UserDefaults(suiteName: APP_GROUP_IDENTIFIER) ?? .standard)
+    public var ghostHideTyping: Bool
     
     @UserDefault(key: Keys.disableSwipeToRecordStory.rawValue)
     public var disableSwipeToRecordStory: Bool   
@@ -448,6 +553,56 @@ public class SGSimpleSettings {
 
     @UserDefault(key: Keys.contextShowHideForwardName.rawValue)
     public var contextShowHideForwardName: Bool
+
+    // MARK: Swiftgram Folder Tabs (W14)
+    @UserDefault(key: Keys.folderTabsShowOnBottom.rawValue)
+    public var folderTabsShowOnBottom: Bool
+    @UserDefault(key: Keys.folderTabsStyle.rawValue)
+    public var folderTabsStyle: String
+    @UserDefault(key: Keys.folderTabsSortOrder.rawValue)
+    public var folderTabsSortOrder: String
+    @UserDefault(key: Keys.folderTabsCustomOrder.rawValue)
+    public var folderTabsCustomOrder: [String]
+    @UserDefault(key: Keys.folderTabsHideTabs.rawValue)
+    public var folderTabsHideTabs: Bool
+    @UserDefault(key: Keys.folderTabsHideOnScroll.rawValue)
+    public var folderTabsHideOnScroll: Bool
+    @UserDefault(key: Keys.folderTabsChangeOnSwipe.rawValue)
+    public var folderTabsChangeOnSwipe: Bool
+    @UserDefault(key: Keys.folderTabsInfiniteSwipe.rawValue)
+    public var folderTabsInfiniteSwipe: Bool
+    @UserDefault(key: Keys.folderTabsMergeGroupsAndSupergroups.rawValue)
+    public var folderTabsMergeGroupsAndSupergroups: Bool
+    @UserDefault(key: Keys.folderTabsHeight.rawValue)
+    public var folderTabsHeight: Double
+    // MARK: Swiftgram Download Manager (W14)
+    @UserDefault(key: Keys.downloadSortOrder.rawValue)
+    public var downloadSortOrder: String
+    @UserDefault(key: Keys.downloadListFilter.rawValue)
+    public var downloadListFilter: String
+    // MARK: Swiftgram Pro Forward + Toast (W15)
+    @UserDefault(key: Keys.proForwardHideNamesDefault.rawValue)
+    public var proForwardHideNamesDefault: Bool
+    @UserDefault(key: Keys.proForwardShowDirectButton.rawValue)
+    public var proForwardShowDirectButton: Bool
+    @UserDefault(key: Keys.proForwardConfirmDirect.rawValue)
+    public var proForwardConfirmDirect: Bool
+    @UserDefault(key: Keys.toastBannerPosition.rawValue)
+    public var toastBannerPosition: String
+    @UserDefault(key: Keys.toastBannerMargin.rawValue)
+    public var toastBannerMargin: Double
+    @UserDefault(key: Keys.toastBannerPaddingHorizontal.rawValue)
+    public var toastBannerPaddingHorizontal: Double
+    @UserDefault(key: Keys.toastBannerPaddingVertical.rawValue)
+    public var toastBannerPaddingVertical: Double
+    @UserDefault(key: Keys.toastBannerTextSize.rawValue)
+    public var toastBannerTextSize: Double
+    @UserDefault(key: Keys.toastBannerType.rawValue)
+    public var toastBannerType: String
+    @UserDefault(key: Keys.toastBannerTimeoutSeconds.rawValue)
+    public var toastBannerTimeoutSeconds: Double
+    @UserDefault(key: Keys.unreadCountOnlyUnmuted.rawValue)
+    public var unreadCountOnlyUnmuted: Bool
 
     @UserDefault(key: Keys.contextShowReport.rawValue)
     public var contextShowReport: Bool
@@ -647,6 +802,22 @@ public class SGSimpleSettings {
 extension SGSimpleSettings {
     public var isStealthModeEnabled: Bool {
         return storyStealthMode && canUseStealthMode
+    }
+
+    /// Effective Ghost Mode state for gating code (Workers 4–6): a sub-feature
+    /// is only in effect while the master switch is on. Read these, not the
+    /// raw sub-toggle properties, when deciding whether to suppress a
+    /// read receipt / online ping / typing action.
+    public var isGhostSecretlyReadActive: Bool {
+        return ghostModeEnabled && ghostSecretlyRead
+    }
+
+    public var isGhostHideOnlineStatusActive: Bool {
+        return ghostModeEnabled && ghostHideOnlineStatus
+    }
+
+    public var isGhostHideTypingActive: Bool {
+        return ghostModeEnabled && ghostHideTyping
     }
     
     public static func makeOutgoingLanguageTranslationKey(accountId: Int64, peerId: Int64) -> String {

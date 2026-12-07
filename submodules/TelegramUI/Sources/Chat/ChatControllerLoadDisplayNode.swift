@@ -1,4 +1,5 @@
 import SGSimpleSettings // MARK: Swiftgram
+import SGGhostTyping // MARK: Swiftgram — Ghost Mode hide-typing (G4)
 import Foundation
 import UIKit
 import SwiftSignalKit
@@ -5184,7 +5185,14 @@ extension ChatControllerImpl {
                                     })
                                     
                                     if found {
-                                        let _ = strongSelf.context.account.updateLocalInputActivity(peerId: activitySpace, activity: .seeingEmojiInteraction(emoticon: emoticon), isPresent: true)
+                                        // Ghost Mode — Hide Typing (G4): the
+                                        // interaction still plays locally;
+                                        // only the
+                                        // `sendMessageEmojiInteractionSeen`
+                                        // broadcast is suppressed.
+                                        if GhostTypingGate.shouldSendActivity(.seeingEmojiInteraction) {
+                                            let _ = strongSelf.context.account.updateLocalInputActivity(peerId: activitySpace, activity: .seeingEmojiInteraction(emoticon: emoticon), isPresent: true)
+                                        }
                                     }
                                 }
                             }

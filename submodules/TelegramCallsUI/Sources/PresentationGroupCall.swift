@@ -4,6 +4,7 @@ import AsyncDisplayKit
 import Postbox
 import TelegramCore
 import SwiftSignalKit
+import SGGhostTyping // MARK: Swiftgram — Ghost Mode hide-typing (G4)
 import Display
 import AVFoundation
 import TelegramVoip
@@ -4066,7 +4067,13 @@ public final class PresentationGroupCallImpl: PresentationGroupCall {
             if shouldBeSendingTyping != self.isSendingTyping {
                 self.isSendingTyping = shouldBeSendingTyping
                 if shouldBeSendingTyping {
-                    self.typingDisposable.set(self.accountContext.account.acquireLocalInputActivity(peerId: PeerActivitySpace(peerId: peerId, category: .voiceChat), activity: .speakingInGroupCall(timestamp: 0)))
+                    // Ghost Mode — Hide Typing (G4): do not acquire the
+                    // speaking activity. The audio-level timer keeps
+                    // running (it drives local mic UI) and the dispose
+                    // path below is untouched.
+                    if GhostTypingGate.shouldSendActivity(.speakingInGroupCall) {
+                        self.typingDisposable.set(self.accountContext.account.acquireLocalInputActivity(peerId: PeerActivitySpace(peerId: peerId, category: .voiceChat), activity: .speakingInGroupCall(timestamp: 0)))
+                    }
                     self.restartMyAudioLevelTimer()
                 } else {
                     self.typingDisposable.set(nil)

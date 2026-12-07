@@ -9,6 +9,9 @@ sgdeps = [
     "//Swiftgram/SGRegDate:SGRegDate",
     "//Swiftgram/SGRegDateScheme:SGRegDateScheme",
     "//Swiftgram/SGDebugUI:SGDebugUI",
+    "//Swiftgram/SGHiddenChats:SGHiddenChats", # MARK: Swiftgram — hidden chats (H1)
+    "//Swiftgram/SGHiddenAccounts:SGHiddenAccounts", # MARK: Swiftgram — hidden accounts (H2)
+    "//Swiftgram/SGFavoriteMessages:SGFavoriteMessages", # MARK: Swiftgram — favourite messages (W13)
 ]
 #
 # MARK: Swiftgram

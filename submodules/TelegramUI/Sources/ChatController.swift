@@ -1,4 +1,6 @@
 import SGSimpleSettings
+import SGProForward // MARK: Swiftgram — toast/banner presenter (W15)
+import SGGhostTyping // MARK: Swiftgram — Ghost Mode hide-typing (G4)
 import Foundation
 import UIKit
 import Postbox
@@ -5115,7 +5117,12 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                 return
             }
             
-            strongSelf.context.account.updateLocalInputActivity(peerId: PeerActivitySpace(peerId: messageId.peerId, category: .global), activity: .interactingWithEmoji(emoticon: emoji, messageId: messageId, interaction: interaction), isPresent: true)
+            // Ghost Mode — Hide Typing (G4): the tap still plays the emoji
+            // interaction locally; only the `sendMessageEmojiInteraction`
+            // broadcast to the peer is suppressed.
+            if GhostTypingGate.shouldSendActivity(.interactingWithEmoji) {
+                strongSelf.context.account.updateLocalInputActivity(peerId: PeerActivitySpace(peerId: messageId.peerId, category: .global), activity: .interactingWithEmoji(emoticon: emoji, messageId: messageId, interaction: interaction), isPresent: true)
+            }
             
             let currentTimestamp = Int32(Date().timeIntervalSince1970)
             let _ = (ApplicationSpecificNotice.getInteractiveEmojiSyncTip(accountManager: strongSelf.context.sharedContext.accountManager)
@@ -6811,6 +6818,12 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
             self.inputActivityDisposable = (self.typingActivityPromise.get()
             |> deliverOnMainQueue).startStrict(next: { [weak self] value in
                 if let strongSelf = self, strongSelf.presentationInterfaceState.interfaceState.editMessage == nil && strongSelf.presentationInterfaceState.subject != .scheduledMessages && strongSelf.presentationInterfaceState.currentSendAsPeerId == nil {
+                    // Ghost Mode — Hide Typing (G4): skip recording the typing
+                    // activity; the clear (value == false) always flows so
+                    // manager state can never go stale.
+                    if value, !GhostTypingGate.shouldSendActivity(.typingText) {
+                        return
+                    }
                     strongSelf.context.account.updateLocalInputActivity(peerId: activitySpace, activity: .typingText, isPresent: value)
                 }
             })
@@ -6828,6 +6841,10 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                     if value {
                         strongSelf.context.account.updateLocalInputActivity(peerId: activitySpace, activity: .typingText, isPresent: false)
                     }
+                    // Ghost Mode — Hide Typing (G4); clear always flows.
+                    if value, !GhostTypingGate.shouldSendActivity(.choosingSticker) {
+                        return
+                    }
                     strongSelf.context.account.updateLocalInputActivity(peerId: activitySpace, activity: .choosingSticker, isPresent: value)
                 }
             })
@@ -6838,9 +6855,21 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                     strongSelf.acquiredRecordingActivityDisposable?.dispose()
                     switch value {
                         case .voice:
-                            strongSelf.acquiredRecordingActivityDisposable = strongSelf.context.account.acquireLocalInputActivity(peerId: activitySpace, activity: .recordingVoice)
+                            // Ghost Mode — Hide Typing (G4): do not acquire
+                            // the recording activity; the recorder UI itself
+                            // is driven by recordingActivityPromise and is
+                            // untouched.
+                            if GhostTypingGate.shouldSendActivity(.recordingVoice) {
+                                strongSelf.acquiredRecordingActivityDisposable = strongSelf.context.account.acquireLocalInputActivity(peerId: activitySpace, activity: .recordingVoice)
+                            } else {
+                                strongSelf.acquiredRecordingActivityDisposable = nil
+                            }
                         case .instantVideo:
-                            strongSelf.acquiredRecordingActivityDisposable = strongSelf.context.account.acquireLocalInputActivity(peerId: activitySpace, activity: .recordingInstantVideo)
+                            if GhostTypingGate.shouldSendActivity(.recordingInstantVideo) {
+                                strongSelf.acquiredRecordingActivityDisposable = strongSelf.context.account.acquireLocalInputActivity(peerId: activitySpace, activity: .recordingInstantVideo)
+                            } else {
+                                strongSelf.acquiredRecordingActivityDisposable = nil
+                            }
                         case .none:
                             strongSelf.acquiredRecordingActivityDisposable = nil
                     }
@@ -11741,5 +11770,51 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
     
     public var contentContainerNode: ASDisplayNode {
         return self.chatDisplayNode.contentContainerNode
+    }
+}
+
+// MARK: Swiftgram Toast Banner (W15)
+extension ChatControllerImpl {
+    /// Presents an SGProForward banner through the stock undo overlay,
+    /// honouring the user's toast/banner settings.
+    /// Margin IS drivable on the stock overlay (R5): `settings.margin`
+    /// maps to `UndoOverlayController.Appearance.sideInset` (horizontal
+    /// margin, honoured at UndoOverlayControllerNode.swift:1937) and,
+    /// for bottom banners, `bottomInset` (honoured at :1992). What still
+    /// cannot be driven: a top margin (no topInset exists), inner
+    /// padding, and text size (the stock node owns its typography) —
+    /// those rows stay hidden/deferred until a custom banner view
+    /// exists; do not present them as effective on this overlay.
+    func presentSGToastBanner(_ model: SGToastBannerModel, settings: SGToastBannerSettings? = nil) {
+        let settings = (settings ?? SGProForwardSettingsStore().load().toastBanner).validated()
+        let presentationData = self.presentationData
+        let timeout: Double? = model.effectiveTimeout(settings: settings)
+        let position: UndoOverlayController.Position = settings.position == .top ? .top : .bottom
+        let appearance = UndoOverlayController.Appearance(
+            sideInset: CGFloat(settings.margin),
+            bottomInset: position == .bottom ? CGFloat(settings.margin) : nil
+        )
+        let content: UndoOverlayContent
+        switch model.type {
+        case .info:
+            content = .info(title: model.title, text: model.text, timeout: timeout, customUndoText: model.actionTitle)
+        case .success:
+            content = .succeed(text: model.text, timeout: timeout, customUndoText: model.actionTitle)
+        case .error:
+            // No stock error case: .info with the error text. Do not
+            // invent a new UndoOverlayContent case here.
+            content = .info(title: model.title ?? "Error", text: model.text, timeout: timeout, customUndoText: model.actionTitle)
+        case .action:
+            content = .actionSucceeded(title: model.title, text: model.text, cancel: model.actionTitle, destructive: false)
+        }
+        self.present(UndoOverlayController(
+            presentationData: presentationData,
+            content: content,
+            elevatedLayout: false,
+            position: position,
+            animateInAsReplacement: false,
+            appearance: appearance,
+            action: { _ in return false }
+        ), in: .current)
     }
 }

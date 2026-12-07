@@ -55,6 +55,11 @@ public enum SendMessageIntentSubject: CaseIterable {
 }
 
 public func donateSendMessageIntent(account: Account, sharedContext: SharedAccountContext, intentContext: SendMessageIntentContext, peerIds: [EnginePeer.Id]) {
+    // SG: no Siri donations — donating a send-message intent lets iOS suggest
+    // a specific chat/person outside the app (long-press menu / Siri
+    // suggestions / Spotlight), which must never expose chats or people.
+    // All call sites keep compiling; the donation simply never happens.
+    return
     if #available(iOSApplicationExtension 13.2, iOS 13.2, *) {
         let _ = (sharedContext.accountManager.transaction { transaction -> Bool in
             if case .none = transaction.getAccessChallengeData() {

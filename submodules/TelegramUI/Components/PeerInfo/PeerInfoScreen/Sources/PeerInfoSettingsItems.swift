@@ -2,6 +2,7 @@ import Foundation
 import UIKit
 import Display
 import AccountContext
+import SGHiddenAccounts // MARK: Swiftgram — hidden accounts (H2)
 import TelegramPresentationData
 import TelegramCore
 import PhoneNumberFormat
@@ -125,6 +126,12 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
         
         if !settings.accountsAndPeers.isEmpty {
             for (peerAccountContext, peer, badgeCount) in settings.accountsAndPeers {
+                // MARK: Swiftgram — hidden accounts (H2): no row for a
+                // hidden account. The current account can never be
+                // hidden, so this only drops the other accounts.
+                if SGHiddenAccounts.shared.isAccountHidden(peerAccountContext.account.id.int64) {
+                    continue
+                }
                 let mappedContext = ItemListPeerItem.Context.custom(ItemListPeerItem.Context.Custom(
                     accountPeerId: peerAccountContext.account.peerId,
                     engine: peerAccountContext.engine,
@@ -564,6 +571,11 @@ func settingsEditingItems(data: PeerInfoScreenData?, state: PeerInfoState, conte
     }
     if let settings = data.globalSettings {
         for (accountContext, peer, _) in settings.accountsAndPeers {
+            // MARK: Swiftgram — hidden accounts (H2): a hidden Premium
+            // account must not drive the visible help text.
+            if SGHiddenAccounts.shared.isAccountHidden(accountContext.account.id.int64) {
+                continue
+            }
             if !accountContext.account.testingEnvironment {
                 if peer.isPremium {
                     hasPremiumAccounts = true

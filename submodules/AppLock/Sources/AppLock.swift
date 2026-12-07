@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import UIKit
+import AsyncDisplayKit // MARK: Swiftgram — pattern host node (H8)
 import TelegramCore
 import Display
 import SwiftSignalKit
@@ -14,6 +15,8 @@ import FastBlur
 import AppLockState
 import PassKit
 import PasscodeCore
+import SGCalculatorGate
+import SGPatternLock // MARK: Swiftgram — pattern app lock (H8)
 
 private func isLocked(passcodeSettings: PresentationPasscodeSettings, state: LockState) -> Bool {
     if state.isManuallyLocked {
@@ -114,6 +117,26 @@ public final class AppLockContextImpl: AppLockContext {
     
     private var coveringView: LockedWindowCoveringView?
     private var passcodeController: PasscodeEntryController?
+    // MARK: Swiftgram — pattern app lock (H8). The pattern screen is
+    // presented FIRST when an app-lock pattern is enrolled (see the
+    // lock branch in init). It is a thin ViewController host around
+    // the plain PatternLockViewController (Window1.present requires a
+    // ContainableController, which a plain UIViewController is not).
+    private var sgPatternLockController: PatternLockAppLockViewController?
+    private let sgPatternStore = PatternLockStore(scope: .appLock)
+    /// Set when the user asks for the PIN from the pattern screen; the
+    /// next lock presentation then goes straight to the PIN. Reset by
+    /// unlock() — every fresh lock starts pattern-first again.
+    private var sgPreferPinEntry = false
+    /// The init param, stored so the pattern delegate can re-present
+    /// the PIN with the same lock-icon frame.
+    private let sgLockIconInitialFrame: () -> CGRect?
+    /// Last lock-evaluation values, stored when the pattern screen is
+    /// presented so "Use PIN instead" can present the stock PIN
+    /// controller with the same challenge data / biometrics.
+    private var sgLastChallengeData: PostboxAccessChallengeData?
+    private var sgLastPresentationData: PresentationData?
+    private var sgLastBiometrics: PasscodeEntryControllerBiometricsMode?
     
     private var timestampRenewTimer: SwiftSignalKit.Timer?
     
@@ -146,6 +169,10 @@ public final class AppLockContextImpl: AppLockContext {
         self.rootPath = rootPath
         self.window = window
         self.rootController = rootController
+        // MARK: Swiftgram — pattern app lock (H8): keep the lock-icon
+        // frame provider so the pattern delegate can re-present the PIN
+        // with the same frame.
+        self.sgLockIconInitialFrame = lockIconInitialFrame
         
         if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: self.rootPath))), let current = try? JSONDecoder().decode(LockState.self, from: data) {
             self.currentStateValue = current
@@ -204,6 +231,12 @@ public final class AppLockContextImpl: AppLockContext {
                     strongSelf.passcodeController = nil
                     passcodeController.dismiss()
                 }
+                // MARK: Swiftgram — pattern app lock (H8): dismissal
+                // symmetry — whichever lock screen is showing goes away.
+                if let patternLockController = strongSelf.sgPatternLockController {
+                    strongSelf.sgPatternLockController = nil
+                    patternLockController.dismiss()
+                }
                 
                 strongSelf.autolockTimeout.set(nil)
                 strongSelf.autolockReportTimeout.set(nil)
@@ -241,37 +274,35 @@ public final class AppLockContextImpl: AppLockContext {
                             passcodeController.requestBiometrics()
                         }
                         passcodeController.ensureInputFocused()
-                    } else {
-                        let passcodeController = PasscodeEntryController(applicationBindings: strongSelf.applicationBindings, accountManager: strongSelf.accountManager, appLockContext: strongSelf, presentationData: presentationData, presentationDataSignal: strongSelf.presentationDataSignal, statusBarHost: window?.statusBarHost, challengeData: accessChallengeData.data, biometrics: biometrics, arguments: PasscodeEntryControllerPresentationArguments(animated: !becameActiveRecently || strongSelf.suppressAutomaticBiometrics, lockIconInitialFrame: {
-                            if let lockViewFrame = lockIconInitialFrame() {
-                                return lockViewFrame
-                            } else {
-                                return CGRect()
-                            }
-                        }))
-                        if becameActiveRecently, !strongSelf.suppressAutomaticBiometrics, isApplicationActive {
-                            passcodeController.presentationCompleted = { [weak self, weak passcodeController] in
-                                if case .enabled = biometrics, self?.suppressAutomaticBiometrics == false {
-                                    passcodeController?.requestBiometrics()
-                                }
-                                passcodeController?.ensureInputFocused()
-                            }
+                    } else if strongSelf.sgPatternLockController == nil {
+                        // MARK: Swiftgram — pattern app lock (H8): when
+                        // an app-lock pattern is enrolled, present the
+                        // pattern screen FIRST; the PIN stays one tap
+                        // away ("Use PIN instead" on the pattern screen).
+                        // VoiceOver users get the PIN first — pattern
+                        // drawing is not VoiceOver-operable. No
+                        // auto-biometrics with the pattern screen: the
+                        // biometric prompt would fight it; biometrics
+                        // still auto-prompt when the user switches to
+                        // the PIN screen. The `== nil` guard matters: the
+                        // sink re-runs while the pattern screen is
+                        // showing, and without it the PIN would be
+                        // presented on top of it.
+                        if !strongSelf.sgPreferPinEntry, !UIAccessibility.isVoiceOverRunning, strongSelf.sgPatternStore.isEnrolled() {
+                            strongSelf.sgPresentPatternLockController(challengeData: accessChallengeData.data, presentationData: presentationData, biometrics: biometrics)
+                        } else {
+                            strongSelf.sgPresentPasscodeController(challengeData: accessChallengeData.data, presentationData: presentationData, biometrics: biometrics, animated: !becameActiveRecently || strongSelf.suppressAutomaticBiometrics, becameActiveRecently: becameActiveRecently, isApplicationActive: isApplicationActive)
                         }
-                        passcodeController.presentedOverCoveringView = true
-                        passcodeController.isOpaqueWhenInOverlay = true
-                        strongSelf.passcodeController = passcodeController
-                        if let rootViewController = strongSelf.rootController {
-                            if let _ = rootViewController.presentedViewController as? UIActivityViewController {
-                            } else if let _ = rootViewController.presentedViewController as? PKPaymentAuthorizationViewController {
-                            } else {
-                                rootViewController.dismiss(animated: false, completion: nil)
-                            }
-                        }
-                        strongSelf.window?.present(passcodeController, on: .passcode)
                     }
                 } else if let passcodeController = strongSelf.passcodeController {
                     strongSelf.passcodeController = nil
                     passcodeController.dismiss()
+                } else if let patternLockController = strongSelf.sgPatternLockController {
+                    // MARK: Swiftgram — pattern app lock (H8): dismissal
+                    // symmetry — unlocked while the pattern screen was
+                    // showing (e.g. unlock() from the pattern delegate).
+                    strongSelf.sgPatternLockController = nil
+                    patternLockController.dismiss()
                 }
             }
             
@@ -279,7 +310,18 @@ public final class AppLockContextImpl: AppLockContext {
             strongSelf.lockStatus.update(isPasscodeLocked: isCurrentlyLocked, isApplicationActive: isApplicationActive, isApplicationInForeground: isApplicationInForeground)
             
             if shouldDisplayCoveringView {
-                if strongSelf.coveringView == nil, let window = strongSelf.window {
+                // MARK: Swiftgram - Calculator gate owns window.coveringView
+                // until the secret code is entered. AppLock must never
+                // replace the gate's view: doing so removes the gate, and
+                // AppLock's own clear path would then expose Telegram
+                // without the code (background-then-foreground while gated,
+                // or a pre-activation lock evaluation at cold launch).
+                // The passcode controller presents *over* the covering view,
+                // so the lock still works with the gate underneath. With
+                // this guard AppLock's stored coveringView stays nil while
+                // the gate owns the slot, so its clear path (guarded by its
+                // own stored view) can no longer remove the gate either.
+                if strongSelf.coveringView == nil, let window = strongSelf.window, !(window.coveringView is CalculatorGateView) {
                     let coveringView = LockedWindowCoveringView(theme: presentationData.theme)
                     coveringView.updateSnapshot(getCoveringViewSnaphot(window: window))
                     strongSelf.coveringView = coveringView
@@ -428,6 +470,9 @@ public final class AppLockContextImpl: AppLockContext {
     }
     
     public func unlock() {
+        // MARK: Swiftgram — pattern app lock (H8): a fresh lock starts
+        // pattern-first again.
+        self.sgPreferPinEntry = false
         self.updateLockState { state in
             var state = state
             
@@ -459,5 +504,151 @@ public final class AppLockContextImpl: AppLockContext {
             state.unlockAttempts = unlockAttempts
             return state
         }
+    }
+}
+
+// MARK: Swiftgram — pattern app lock (H8)
+
+extension AppLockContextImpl {
+    /// Presents the stock PIN controller. Extracted verbatim from the
+    /// lock branch in init so the pattern delegate can re-present it
+    /// ("Use PIN instead") with the same challenge data, biometrics
+    /// and lock-icon frame.
+    private func sgPresentPasscodeController(challengeData: PostboxAccessChallengeData, presentationData: PresentationData, biometrics: PasscodeEntryControllerBiometricsMode, animated: Bool, becameActiveRecently: Bool, isApplicationActive: Bool) {
+        let passcodeController = PasscodeEntryController(applicationBindings: self.applicationBindings, accountManager: self.accountManager, appLockContext: self, presentationData: presentationData, presentationDataSignal: self.presentationDataSignal, statusBarHost: self.window?.statusBarHost, challengeData: challengeData, biometrics: biometrics, arguments: PasscodeEntryControllerPresentationArguments(animated: animated, lockIconInitialFrame: { [weak self] in
+            if let lockViewFrame = self?.sgLockIconInitialFrame() {
+                return lockViewFrame
+            } else {
+                return CGRect()
+            }
+        }))
+        if becameActiveRecently, !self.suppressAutomaticBiometrics, isApplicationActive {
+            passcodeController.presentationCompleted = { [weak self, weak passcodeController] in
+                if case .enabled = biometrics, self?.suppressAutomaticBiometrics == false {
+                    passcodeController?.requestBiometrics()
+                }
+                passcodeController?.ensureInputFocused()
+            }
+        }
+        passcodeController.presentedOverCoveringView = true
+        passcodeController.isOpaqueWhenInOverlay = true
+        self.passcodeController = passcodeController
+        if let rootViewController = self.rootController {
+            if let _ = rootViewController.presentedViewController as? UIActivityViewController {
+            } else if let _ = rootViewController.presentedViewController as? PKPaymentAuthorizationViewController {
+            } else {
+                rootViewController.dismiss(animated: false, completion: nil)
+            }
+        }
+        self.window?.present(passcodeController, on: .passcode)
+    }
+
+    /// Presents the pattern screen first. The challenge data /
+    /// presentation data / biometrics are stored so "Use PIN instead"
+    /// can present the stock PIN controller afterwards.
+    private func sgPresentPatternLockController(challengeData: PostboxAccessChallengeData, presentationData: PresentationData, biometrics: PasscodeEntryControllerBiometricsMode) {
+        self.sgLastChallengeData = challengeData
+        self.sgLastPresentationData = presentationData
+        self.sgLastBiometrics = biometrics
+        let patternController = PatternLockViewController(scope: .appLock, mode: .verify, allowsCancel: false, showsPinAlternative: true)
+        patternController.delegate = self
+        let host = PatternLockAppLockViewController(patternController: patternController)
+        host.presentedOverCoveringView = true
+        host.isOpaqueWhenInOverlay = true
+        self.sgPatternLockController = host
+        if let rootViewController = self.rootController {
+            if let _ = rootViewController.presentedViewController as? UIActivityViewController {
+            } else if let _ = rootViewController.presentedViewController as? PKPaymentAuthorizationViewController {
+            } else {
+                rootViewController.dismiss(animated: false, completion: nil)
+            }
+        }
+        self.window?.present(host, on: .passcode)
+    }
+}
+
+extension AppLockContextImpl: PatternLockViewControllerDelegate {
+    public func patternLockViewControllerDidUnlock(_ controller: PatternLockViewController) {
+        // Same path as a PIN success with no session consumer
+        // (PasscodeEntryController.verifyCode): AppLockContext.unlock().
+        // No PasscodeSession is minted in that path, and none is minted
+        // here either — session-gated actions still need PIN/biometrics
+        // afterwards. The sink's unlocked branch also dismisses the
+        // host; dismissing here as well is harmless.
+        self.unlock()
+        if let host = self.sgPatternLockController {
+            self.sgPatternLockController = nil
+            host.dismiss()
+        }
+    }
+
+    public func patternLockViewControllerDidSetPattern(_ controller: PatternLockViewController) {
+        // Verify mode never enrolls; nothing to do.
+    }
+
+    public func patternLockViewControllerDidCancel(_ controller: PatternLockViewController) {
+        // Verify mode with allowsCancel: false has no cancel path; the
+        // lock screen cannot be dismissed without unlocking.
+    }
+
+    public func patternLockViewControllerDidRequestPinUnlock(_ controller: PatternLockViewController) {
+        guard let host = self.sgPatternLockController else {
+            return
+        }
+        self.sgPatternLockController = nil
+        self.sgPreferPinEntry = true
+        // Present the PIN after the host is gone: presenting while a
+        // dismissal is in flight races Window1.present.
+        host.dismiss { [weak self] in
+            guard let self else {
+                return
+            }
+            if let challengeData = self.sgLastChallengeData, let presentationData = self.sgLastPresentationData, let biometrics = self.sgLastBiometrics {
+                self.sgPresentPasscodeController(challengeData: challengeData, presentationData: presentationData, biometrics: biometrics, animated: true, becameActiveRecently: false, isApplicationActive: true)
+            }
+        }
+    }
+}
+
+/// Thin ViewController host around the plain PatternLockViewController:
+/// Window1.present requires a ContainableController (displayNode,
+/// ready, ...), which a plain UIViewController is not. Hosting follows
+/// SGSwiftUIController: addChild + insertSubview in loadDisplayNode,
+/// frame updates in containerLayoutUpdated, appearance forwarded once
+/// via UIKit containment.
+private final class PatternLockAppLockViewController: ViewController {
+    private let patternController: PatternLockViewController
+
+    init(patternController: PatternLockViewController) {
+        self.patternController = patternController
+        super.init(navigationBarPresentationData: nil)
+    }
+
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override public var shouldAutomaticallyForwardAppearanceMethods: Bool {
+        return false
+    }
+
+    override public func loadDisplayNode() {
+        self.displayNode = ASDisplayNode()
+        self.displayNode.backgroundColor = .black
+        self.displayNodeDidLoad()
+        self.addChild(self.patternController)
+        let patternView = self.patternController.view!
+        // Telegram updates the node's bounds and the child's frame
+        // independently during transitions; autoresizing would apply
+        // the same size delta twice (SGSwiftUIController).
+        patternView.autoresizingMask = []
+        self.displayNode.view.insertSubview(patternView, at: 0)
+        patternView.frame = self.displayNode.bounds
+        self.patternController.didMove(toParent: self)
+    }
+
+    override public func containerLayoutUpdated(_ layout: ContainerViewLayout, transition: ContainedViewLayoutTransition) {
+        super.containerLayoutUpdated(layout, transition: transition)
+        transition.updateFrame(view: self.patternController.view, frame: CGRect(origin: .zero, size: layout.size))
     }
 }

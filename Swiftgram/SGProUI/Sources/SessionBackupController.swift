@@ -8,6 +8,7 @@ import TelegramPresentationData
 import PresentationDataUtils
 import SGSimpleSettings
 import SGLogging
+import SGHiddenAccounts // MARK: Swiftgram — hidden accounts (H2)
 import SGKeychainBackupManager
 
 struct SessionBackup: Codable {
@@ -106,6 +107,17 @@ struct SessionBackupManagerView: View {
         |> deliverOnMainQueue
         
         let signal2 = context.sharedContext.activeAccountsWithInfo
+        // MARK: Swiftgram — hidden accounts (H2): a hidden account's
+        // session must not appear in the backup list (its peer name
+        // would name the account). The primary can never be hidden.
+        |> map { primary, accounts in
+            return (primary, accounts.filter { accountWithInfo in
+                if let primary = primary, accountWithInfo.account.id == primary {
+                    return true
+                }
+                return !SGHiddenAccounts.shared.isAccountHidden(accountWithInfo.account.id.int64)
+            })
+        }
         |> take(1)
         |> deliverOnMainQueue
         
