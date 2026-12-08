@@ -1,0 +1,539 @@
+# Swiftgram iOS (Calculator) — unsigned IPA build on Codemagic
+#
+# Codemagic equivalent of .github/workflows/swiftgram-ios.yml, for running
+# in PARALLEL with GitHub Actions on Codemagic's free personal plan
+# (500 macOS M2 minutes/month, 120-minute build cap, 3 GB cache).
+# Every GitHub step is translated below; GitHub-only mechanisms and their
+# Codemagic equivalents:
+#  - actions/checkout (submodules: recursive) -> Codemagic clones the repo;
+#    the first script step additionally runs git submodule update --init
+#    --recursive so the bazel-rules submodules are guaranteed populated.
+#  - actions/setup-python 3.10 -> the Codemagic macOS image's system
+#    python3 (Make.py has no third-party dependencies).
+#  - actions/cache restore/save (always) -> cache_paths below; Codemagic
+#    restores before the build and saves after it automatically. NOTE:
+#    the free-plan cache is capped at 3 GB, so a large Bazel cache may be
+#    truncated/evicted where GitHub kept it whole.
+#  - $GITHUB_ENV exports -> $CM_ENV (Codemagic's cross-step env file).
+#  - GITHUB_RUN_NUMBER / GITHUB_SHA -> CM_BUILD_NUMBER (fallback
+#    BUILD_NUMBER) / CM_COMMIT.
+#  - actions/upload-artifact (success) + failure diagnostics -> the
+#    artifacts globs below. Codemagic collects artifacts at the end of
+#    the build; on a failed build the manifest may not be collected the
+#    way the GitHub failure-diagnostics artifact was.
+#  - if: always() cleanup -> final script step. Codemagic has no
+#    per-step always(); if an earlier step fails the cleanup step does
+#    not run, but the build VM is ephemeral, so the generated credential
+#    file dies with it. The manifest status correction likewise only
+#    runs on the success path.
+#  - workflow_dispatch input configuration -> fixed CONFIGURATION var
+#    below (release_arm64, the GitHub default). Change it in the
+#    Codemagic UI / here for a debug_arm64 build.
+#
+# Secrets: TELEGRAM_API_ID and TELEGRAM_API_HASH must be created in the
+# Codemagic UI as SECURE variables in an environment variable group
+# named "telegram" (App settings -> Environment variables). Their values
+# never appear in this file. APPLE_TEAM_ID is optional: add it to the
+# same group to embed a real team in the sideload entitlements; without
+# it the placeholder team XXXXXXXXXX is used, exactly as on GitHub.
+# APP_BUNDLE_ID is not secret and is set plainly below.
+#
+# Triggering: deliberately NO triggering section — builds start manually
+# from the Codemagic UI only, to preserve the free minutes.
+
+workflows:
+  swiftgram-calculator-ios:
+    name: Swiftgram Calculator iOS (unsigned IPA)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      # Codemagic default since 2026-11-29; pinned explicitly so a future
+      # default change cannot silently move the toolchain. (GitHub pins
+      # the versions.json Xcode 27.1 exactly; 27.2 is the Codemagic
+      # image this workflow was prepared against.)
+      xcode: 27.2
+      groups:
+        - telegram
+      vars:
+        APP_BUNDLE_ID: com.b20229276.calculator
+        CONFIGURATION: release_arm64
+    cache:
+      cache_paths:
+        - $HOME/telegram-bazel-cache
+    scripts:
+      - name: Fetch submodules
+        script: |
+          set -euo pipefail
+          git submodule update --init --recursive
+          python3 --version
+
+      - name: Preflight — secrets, versions, submodules
+        script: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, sys
+          env = os.environ
+          missing = [k for k in ('TELEGRAM_API_ID', 'TELEGRAM_API_HASH', 'APP_BUNDLE_ID')
+                     if not env.get(k, '').strip()]
+          if missing:
+              sys.exit('Missing Codemagic variables (group "telegram" + vars): ' + ', '.join(missing))
+          checks = {
+              'TELEGRAM_API_ID': r'[1-9][0-9]{0,9}',
+              'TELEGRAM_API_HASH': r'[0-9a-fA-F]{32}',
+              'APP_BUNDLE_ID': r'[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+',
+          }
+          for name, pattern in checks.items():
+              if not re.fullmatch(pattern, env[name].strip()):
+                  sys.exit('Invalid format for ' + name)  # never print the value
+          if int(env['TELEGRAM_API_ID']) > 2147483647:
+              sys.exit('TELEGRAM_API_ID exceeds Int32')
+          team = env.get('APPLE_TEAM_ID', '').strip()
+          if team and not re.fullmatch(r'[A-Z0-9]{10}', team):
+              sys.exit('Invalid format for APPLE_TEAM_ID')
+          print('Team ID supplied:', 'yes (real team in embedded entitlements)'
+                if team else 'no (placeholder team XXXXXXXXXX in embedded entitlements; signer rewrites it)')
+          versions = json.load(open('versions.json'))
+          print('Tree versions:', versions)
+          # Submodules must be populated. In the local zip copy
+          # build-system/bazel-rules/* are EMPTY dirs; on the runner they must
+          # not be, or the Bazel build cannot even start.
+          sentinels = [
+              'build-system/bazel-rules/rules_apple',
+              'build-system/bazel-rules/rules_swift',
+              'submodules/TelegramUI/Sources/AppDelegate.swift',
+              'Swiftgram/SGCalculatorGate/Sources/CalculatorGate.swift',
+          ]
+          for path in sentinels:
+              if not os.path.exists(path) or (os.path.isdir(path) and not os.listdir(path)):
+                  sys.exit('Submodule/source missing or empty (git submodule update --init --recursive): ' + path)
+          print('Preflight OK')
+          PY
+
+      - name: Verify the selected Xcode
+        script: |
+          set -euo pipefail
+          # environment.xcode above already selected the toolchain (the
+          # GitHub workflow xcode-selects the versions.json pin itself).
+          DEVELOPER_DIR="$(xcode-select -p)"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$CM_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          df -h .
+
+      # The image ships other Xcodes, simulator runtimes and SDKs the build
+      # never uses. On GitHub's 14 GB standard runner the disk died about
+      # an hour into the build without this; Codemagic M2 disks are larger,
+      # so this is best-effort here and must never fail the build.
+      - name: Free disk space
+        script: |
+          set -uo pipefail
+          df -h / || true
+          KEEP="$(cd "${DEVELOPER_DIR%/Contents/Developer}" 2>/dev/null && pwd -P || true)"
+          if [[ -n "$KEEP" && -x "$KEEP/Contents/Developer/usr/bin/xcodebuild" ]]; then
+            for app in /Applications/Xcode*.app; do
+              if [[ ! -L "$app" && "$(cd "$app" 2>/dev/null && pwd -P)" != "$KEEP" ]]; then
+                sudo rm -rf "$app" &
+              fi
+            done
+          fi
+          xcrun simctl shutdown all 2>/dev/null || true
+          xcrun simctl delete all 2>/dev/null || true
+          xcrun simctl runtime delete all 2>/dev/null || true
+          sudo rm -rf ~/Library/Android /usr/local/share/dotnet ~/.dotnet ~/Library/Developer/CoreSimulator/Caches &
+          wait || true
+          df -h / || true
+          sysctl -n hw.memsize hw.ncpu || true
+
+      # Xcode 26 and later ship the Metal compiler as a separate download;
+      # the shaders need it.
+      - name: Install the Metal toolchain
+        script: |
+          set -euo pipefail
+          if ! xcrun metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          for attempt in $(seq 1 60); do
+            if xcrun metal --version; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "ERROR: The Metal toolchain did not become available"
+          exit 1
+
+      - name: Check build utilities
+        script: |
+          set -euo pipefail
+          if ! command -v ccache >/dev/null; then
+            brew install ccache
+          fi
+          ccache --version
+
+      - name: Write build configuration (secrets -> JSON, chmod 600)
+        script: |
+          set -euo pipefail
+          mkdir -p build-input artifacts
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          team = os.environ.get('APPLE_TEAM_ID', '').strip()
+          # Make.py REQUIRES a team_id key in the configuration JSON, but it is
+          # only written verbatim into build-input/.../variables.bzl as
+          # telegram_team_id. With --xcodeManagedCodesigning +
+          # --disableProvisioningProfiles + disable_legacy_signing no real
+          # signing happens, so a placeholder is enough to BUILD. The real
+          # Team ID only matters for the optional sideload-entitlements step
+          # below, and is replaced anyway when AltStore/SideStore re-signs.
+          config = {
+              'bundle_id': os.environ['APP_BUNDLE_ID'].strip(),
+              'api_id': os.environ['TELEGRAM_API_ID'].strip(),
+              'api_hash': os.environ['TELEGRAM_API_HASH'].strip(),
+              'team_id': team if team else 'XXXXXXXXXX',
+              'app_center_id': '0', 'is_internal_build': 'true',
+              'is_appstore_build': 'false', 'appstore_id': '0',
+              'app_specific_url_scheme': 'sg', 'premium_iap_product_id': '',
+              'enable_siri': False, 'enable_icloud': False, 'sg_config': '',
+          }
+          path = Path('build-input/swiftgram-ci-configuration.json')
+          path.write_text(json.dumps(config), encoding='utf-8')
+          path.chmod(0o600)
+          # Codemagic equivalents of GITHUB_RUN_NUMBER / GITHUB_RUN_ATTEMPT /
+          # GITHUB_SHA. There is no run-attempt counter; a re-run is a new
+          # build with a new CM_BUILD_NUMBER.
+          run_number = os.environ.get('CM_BUILD_NUMBER') or os.environ.get('BUILD_NUMBER') or '1'
+          number = 200000 + int(run_number) * 100 + 1
+          manifest = {
+              'source_commit': os.environ.get('CM_COMMIT', ''),
+              'configuration': os.environ.get('CONFIGURATION', 'release_arm64'),
+              'signing': 'unsigned (ad-hoc); requires re-signing to install',
+              'team_id_source': 'secret' if team else 'placeholder',
+              'bundle_id': config['bundle_id'],
+              'build_number': number,
+              'status': 'running',
+          }
+          Path('artifacts/build-manifest.json').write_text(
+              json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+          # Export BUILD_NUMBER for the later steps from inside this script,
+          # via Codemagic's $CM_ENV (the $GITHUB_ENV equivalent). Writing it
+          # from Python avoids the command-substitution trap that silently
+          # exported an empty value on GitHub.
+          with open(os.environ['CM_ENV'], 'a', encoding='utf-8') as env_file:
+              env_file.write(f'BUILD_NUMBER={number}\n')
+          print('Build number:', number)
+          PY
+          grep -q "^BUILD_NUMBER=[0-9][0-9]*$" "$CM_ENV" || { echo 'ERROR: BUILD_NUMBER was not exported to CM_ENV'; exit 1; }
+
+      - name: Patch rules_apple profile guard (unsigned CI)
+        script: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil, sys
+          path = Path('build-system/bazel-rules/rules_apple/apple/internal/ios_rules.bzl')
+          if not path.is_file():
+              sys.exit('rules_apple not populated (submodules missing): ' + str(path))
+          shutil.copyfile(path, '/tmp/ios_rules.bzl.orig')
+          text = path.read_text(encoding='utf-8')
+          guard = ('    if platform_prerequisites.platform.is_device:\n'
+                   '        processor_partials.append(\n'
+                   '            partials.provisioning_profile_partial(')
+          if guard not in text:
+              sys.exit('Pinned rules_apple profile guard changed; '
+                       'update this step for the new revision instead of guessing.')
+          # Gate only that partial on disable_legacy_signing, exactly as
+          # AyuGram does. Restored in the cleanup step.
+          path.write_text(text.replace(guard, guard.replace(
+              'platform.is_device:',
+              'platform.is_device and "disable_legacy_signing" not in features:')),
+              encoding='utf-8')
+          print('rules_apple profile guard patched')
+          PY
+
+      - name: Append unsigned-CI flags to .bazelrc
+        script: |
+          set -euo pipefail
+          cp .bazelrc /tmp/bazelrc.orig
+          cat >> .bazelrc <<'EOF'
+
+          # Temporary unsigned-CI settings (restored in cleanup)
+          # Make.py clears PATH before invoking Bazel. Genrules need Homebrew's
+          # ccache for TDLib's CMake launchers.
+          build --action_env=PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+          build --//Telegram:disableProvisioningProfiles=true
+          build --features=disable_legacy_signing
+          build --jobs=2
+          build --worker_max_instances=SwiftCompile=1
+          # A module with many warnings can exceed Bazel's 1 MB output cap,
+          # which hides its compile errors from the log.
+          build --experimental_ui_max_stdouterr_bytes=-1
+          # Each new Xcode adds warnings, and with -warnings-as-errors one module
+          # failing hides the errors of every module above it until the next run.
+          build --@build_bazel_rules_swift//swift:copt=-no-warnings-as-errors
+          EOF
+
+      - name: Locate pinned Bazel and generate project
+        script: |
+          set -euo pipefail
+          [[ -n "${BUILD_NUMBER:-}" ]] || { echo 'ERROR: BUILD_NUMBER is empty — the "Write build configuration" step did not export it'; exit 1; }
+          # The repository downloads and checksums its own Bazel (versions.json
+          # 9.2.0), not any preinstalled Bazel.
+          BAZEL="$(python3 - <<'PY'
+          import sys
+          sys.path.insert(0, 'build-system/Make')
+          from BazelLocation import locate_bazel, calculate_sha256
+          import json
+          versions = json.load(open('versions.json'))
+          bazel = locate_bazel('.', None, None)
+          expected_version, expected_hash = versions['bazel'].split(':', 1)
+          assert calculate_sha256(bazel) == expected_hash, 'Downloaded Bazel does not match versions.json SHA256'
+          print(bazel)
+          PY
+          )"
+          # locate_bazel returns a relative path (./build-input/...), but
+          # Make.py resolves the binary by joining it onto every clean-PATH
+          # entry, so a relative path can never resolve and generateProject
+          # fails with "Could not resolve ... to a valid executable file".
+          # Upstream passes an absolute path (locate_bazel(os.getcwd())).
+          BAZEL="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$BAZEL")"
+          [[ -x "$BAZEL" ]] || { echo "ERROR: Pinned Bazel binary is not executable: $BAZEL"; exit 1; }
+          "$BAZEL" --version
+          mkdir -p "$HOME/telegram-bazel-cache"
+          AYUGRAM_BAZEL_CACHE="$HOME/telegram-bazel-cache" \
+          python3 -u build-system/Make/Make.py --bazel="$BAZEL" \
+            --cacheDir="$HOME/telegram-bazel-cache" \
+            generateProject \
+            --configurationPath=build-input/swiftgram-ci-configuration.json \
+            --xcodeManagedCodesigning \
+            --disableProvisioningProfiles \
+            --buildNumber="$BUILD_NUMBER"
+          [[ -d Telegram/Swiftgram.xcodeproj ]] || { echo "ERROR: Make.py did not generate Telegram/Swiftgram.xcodeproj"; exit 1; }
+
+      - name: Build the app (device, unsigned)
+        script: |
+          set -euo pipefail
+          [[ -n "${BUILD_NUMBER:-}" ]] || { echo 'ERROR: BUILD_NUMBER is empty — the "Write build configuration" step did not export it'; exit 1; }
+          BAZEL="$(python3 - <<'PY'
+          import sys
+          sys.path.insert(0, 'build-system/Make')
+          from BazelLocation import locate_bazel, calculate_sha256
+          import json
+          versions = json.load(open('versions.json'))
+          bazel = locate_bazel('.', None, None)
+          expected_version, expected_hash = versions['bazel'].split(':', 1)
+          assert calculate_sha256(bazel) == expected_hash, 'Downloaded Bazel does not match versions.json SHA256'
+          print(bazel)
+          PY
+          )"
+          # Same relative-path trap as the generateProject step: Make.py can
+          # only resolve an absolute bazel path (see above).
+          BAZEL="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$BAZEL")"
+          [[ -x "$BAZEL" ]] || { echo "ERROR: Pinned Bazel binary not found under build-input/"; exit 1; }
+          mkdir -p "$HOME/telegram-bazel-cache"
+          python3 -u build-system/Make/Make.py --bazel="$BAZEL" \
+            --cacheDir="$HOME/telegram-bazel-cache" \
+            build --continueOnError \
+            --configurationPath=build-input/swiftgram-ci-configuration.json \
+            --xcodeManagedCodesigning \
+            --disableProvisioningProfiles \
+            --buildNumber="$BUILD_NUMBER" \
+            --configuration="$CONFIGURATION" || { df -h .; exit 1; }
+          ls -la bazel-bin/Telegram/Swiftgram.ipa build/artifacts/Swiftgram.ipa 2>/dev/null || true
+
+      - name: Collect and verify the IPA
+        script: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, plistlib, re, shutil, sys, zipfile
+          from pathlib import Path
+          candidates = [Path('bazel-bin/Telegram/Swiftgram.ipa'),
+                        Path('build/artifacts/Swiftgram.ipa')]
+          ipa = next((p for p in candidates if p.is_file()), None)
+          if ipa is None:
+              sys.exit('Make.py finished but no Swiftgram.ipa was produced')
+          with zipfile.ZipFile(ipa) as archive:
+              if archive.testzip():
+                  sys.exit('Corrupt IPA')
+              mains = [n for n in archive.namelist()
+                       if re.fullmatch(r'Payload/[^/]+\.app/Info\.plist', n)]
+              if len(mains) != 1:
+                  sys.exit('IPA must contain exactly one main application')
+              info = plistlib.loads(archive.read(mains[0]))
+              import os
+              if info.get('CFBundleIdentifier') != os.environ['APP_BUNDLE_ID']:
+                  sys.exit('Unexpected bundle identifier in IPA')
+              if 'iPhoneOS' not in info.get('CFBundleSupportedPlatforms', []):
+                  sys.exit('IPA is not a device build (simulator artifacts cannot be installed)')
+              exe = mains[0].rsplit('/', 1)[0] + '/' + info['CFBundleExecutable']
+              if exe not in archive.namelist() or archive.getinfo(exe).file_size == 0:
+                  sys.exit('Missing application executable')
+              # Calculator build (deep-08 H1): assert the exact extension
+              # set HERE, in the step that always runs. The entitlements
+              # step used to be the only place checking this, and it was
+              # skipped without a Team ID secret -- a wrong appex set
+              # (leak extensions re-embedded, or BroadcastUpload dropped)
+              # would have shipped green.
+              names = archive.namelist()
+              appex = sorted({n.split('/')[3] for n in names
+                              if re.match(r'Payload/[^/]+\.app/PlugIns/[^/]+\.appex/', n)})
+              if appex != ['BroadcastUploadExtension.appex']:
+                  sys.exit('Unexpected app extension set (want exactly '
+                           'BroadcastUploadExtension.appex): ' + repr(appex))
+              app_dir = mains[0].rsplit('/', 1)[0]
+              ext_info = plistlib.loads(archive.read(
+                  app_dir + '/PlugIns/BroadcastUploadExtension.appex/Info.plist'))
+              if ext_info.get('CFBundleIdentifier') != info['CFBundleIdentifier'] + '.BroadcastUpload':
+                  sys.exit('BroadcastUpload extension bundle id is not <app>.BroadcastUpload: '
+                           + str(ext_info.get('CFBundleIdentifier')))
+              if any('/Watch/' in n for n in names):
+                  sys.exit('IPA unexpectedly contains a Watch payload')
+          target = Path('artifacts/Swiftgram-Calculator-unsigned.ipa')
+          shutil.copyfile(ipa, target)
+          target.chmod(0o644)
+          manifest_path = Path('artifacts/build-manifest.json')
+          manifest = json.loads(manifest_path.read_text())
+          # deep-08 H2: do NOT record sha256/status=success here -- the
+          # entitlements step rewrites the IPA in place after this, so a
+          # hash taken now would never match the shipped file. The
+          # finalize step after entitlements computes both.
+          manifest.pop('sha256', None)
+          manifest.update(ipa=target.name, app=info, status='collected',
+                          extensions=['BroadcastUploadExtension.appex'])
+          manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
+          print('Verified device IPA:', target.name)
+          PY
+
+      # ALWAYS embed (deep-07 finding 1.2): ad-hoc signs the app and the
+      # BroadcastUpload extension with the app-group entitlement
+      # (group.<bundle_id>) plus keychain-access-groups, because
+      # re-signing tools read the requested entitlements from the
+      # binaries -- an IPA requesting nothing gives the signer nothing
+      # to preserve, and the app then cannot find its shared container.
+      # Without a real Team ID a placeholder team (XXXXXXXXXX) is used;
+      # the signer rewrites the team anyway. Caveat (deep-07): if a
+      # signer stamps the group verbatim and its profile forbids it,
+      # install fails loudly (0xe8008015) instead of silently -- better
+      # diagnostics, and the sandbox fallback covers the group-dropped
+      # case at runtime.
+      - name: Embed sideload entitlements (always; placeholder team without a secret)
+        script: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import plistlib, subprocess, sys, tempfile, zipfile
+          from pathlib import Path
+          # Calculator build embeds only BroadcastUploadExtension; Share,
+          # NotificationContent/Service, Intents and Widget are deliberately
+          # not packaged (calculator-gate bypass surfaces / notifications off).
+          REQUIRED = ['BroadcastUploadExtension']
+          ipa = Path('artifacts/Swiftgram-Calculator-unsigned.ipa')
+          team = __import__('os').environ.get('APPLE_TEAM_ID', '').strip() or 'XXXXXXXXXX'
+          def run(args, capture=False):
+              return subprocess.run(args, check=True, text=True,
+                  stdout=subprocess.PIPE if capture else None).stdout
+          def sign(path, entitlements=None, work=None):
+              args = ['codesign', '--force', '--sign', '-', '--timestamp=none']
+              if entitlements is not None:
+                  target = work / (path.name + '.entitlements')
+                  target.write_bytes(plistlib.dumps(entitlements))
+                  args += ['--entitlements', str(target), '--generate-entitlement-der']
+              run(args + [str(path)])
+          with tempfile.TemporaryDirectory() as tmp:
+              work = Path(tmp); root = work / 'ipa'
+              run(['ditto', '-x', '-k', str(ipa), str(root)])
+              apps = list((root / 'Payload').glob('*.app'))
+              assert len(apps) == 1, 'IPA must contain exactly one main application'
+              app = apps[0]
+              bundle_id = plistlib.loads((app / 'Info.plist').read_bytes())['CFBundleIdentifier']
+              group = 'group.' + bundle_id
+              plugins = sorted((app / 'PlugIns').glob('*.appex'))
+              names = [p.name for p in plugins]
+              if names != [r + '.appex' for r in REQUIRED]:
+                  sys.exit('Unexpected app extension set: ' + repr(names))
+              def entitlements(bid):
+                  # keychain-access-groups (deep-03 H1 / deep-07 §6): the
+                  # private team group plus the team-independent app
+                  # group, which is where the stock passcode and the
+                  # hidden-passcode/pattern records live. Without this
+                  # fragment those records depend on the signer
+                  # inventing the group from application-groups alone.
+                  return {'application-identifier': team + '.' + bid,
+                          'com.apple.developer.team-identifier': team,
+                          'com.apple.security.application-groups': [group],
+                          'keychain-access-groups': [team + '.' + bid, group]}
+              code = [p for p in app.rglob('*')
+                      if p.suffix == '.framework' or (p.suffix == '.dylib' and p.is_file())]
+              for p in sorted(code, key=lambda x: len(x.parts), reverse=True):
+                  sign(p)
+              signed = {}
+              for plugin in plugins:
+                  pid = plistlib.loads((plugin / 'Info.plist').read_bytes())['CFBundleIdentifier']
+                  assert pid.startswith(bundle_id + '.'), 'Extension bundle id not under app: ' + plugin.name
+                  signed[plugin] = entitlements(pid)
+                  sign(plugin, signed[plugin], work)
+              signed[app] = entitlements(bundle_id)
+              sign(app, signed[app], work)
+              for bundle, expected in signed.items():
+                  out = run(['codesign', '-d', '--entitlements', '-', '--xml', str(bundle)], capture=True)
+                  got = plistlib.loads(out) if out else {}
+                  assert got.get('com.apple.security.application-groups') == [group], \
+                      'App group entitlement was not embedded: ' + bundle.name
+                  assert group in (got.get('keychain-access-groups') or []), \
+                      'Keychain access group was not embedded: ' + bundle.name
+              rebuilt = work / 'rebuilt.ipa'
+              run(['ditto', '-c', '-k', '--norsrc', str(root), str(rebuilt)])
+              ipa.write_bytes(rebuilt.read_bytes())
+          print('Sideload entitlements embedded (team:', team + ')')
+          PY
+
+      # deep-08 H2: manifest status/sha256 are finalized only now, after
+      # the entitlements step has rewritten the IPA, so the hash always
+      # matches the shipped file and 'success' means the whole pipeline
+      # (collect + appex assertion + entitlements) passed.
+      - name: Finalize build manifest
+        script: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          ipa = Path('artifacts/Swiftgram-Calculator-unsigned.ipa')
+          if not ipa.is_file():
+              raise SystemExit('Finalize: IPA missing after entitlements step')
+          manifest_path = Path('artifacts/build-manifest.json')
+          manifest = json.loads(manifest_path.read_text())
+          manifest.update(
+              status='success',
+              sha256=hashlib.sha256(ipa.read_bytes()).hexdigest(),
+              ipa_size_bytes=ipa.stat().st_size,
+              entitlements_embedded=True,
+              entitlements_team='secret' if os.environ.get('APPLE_TEAM_ID', '').strip() else 'placeholder',
+          )
+          manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
+          print('Manifest finalized: status=success sha256=' + manifest['sha256'])
+          PY
+
+      # Codemagic has no if: always() step; on the success path this runs
+      # before artifact collection, exactly as on GitHub. On failure the
+      # VM (and the credential file in it) is discarded anyway.
+      - name: Remove generated credential files and restore patched files
+        script: |
+          rm -f build-input/swiftgram-ci-configuration.json \
+                build-input/configuration-repository/variables.bzl
+          [[ -f /tmp/ios_rules.bzl.orig ]] && cp /tmp/ios_rules.bzl.orig \
+            build-system/bazel-rules/rules_apple/apple/internal/ios_rules.bzl || true
+          [[ -f /tmp/bazelrc.orig ]] && cp /tmp/bazelrc.orig .bazelrc || true
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          p = Path('artifacts/build-manifest.json')
+          try:
+              if p.exists():
+                  m = json.loads(p.read_text())
+                  if m.get('status') != 'success':
+                      m['status'] = 'failed'
+                      m.pop('sha256', None)
+                  p.write_text(json.dumps(m, indent=2) + '\n')
+          except Exception as error:
+              print('Manifest status correction skipped:', error)
+          PY
+    artifacts:
+      - artifacts/*.ipa
+      - artifacts/build-manifest.json
