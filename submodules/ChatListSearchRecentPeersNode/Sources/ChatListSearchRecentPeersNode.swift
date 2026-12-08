@@ -242,7 +242,7 @@ public final class ChatListSearchRecentPeersNode: ASDisplayNode {
             _internal_recentPeers(accountPeerId: accountPeerId, postbox: stateManager.postbox),
             sgHiddenChatsDidChangeSignal()
         )
-        |> map { value, _ -> RecentPeers in
+        |> map { (value: RecentPeers, _: Void) -> RecentPeers in
             switch value {
             case let .peers(peers):
                 let hidden = HiddenChatStore.filterPeerIdSet(accountId: accountId)
@@ -263,10 +263,10 @@ public final class ChatListSearchRecentPeersNode: ASDisplayNode {
                     return true
             }
         }
-        |> mapToSignal { recent in
+        |> mapToSignal { (recent: RecentPeers) -> Signal<([EnginePeer], [EnginePeer.Id: (Int32, Bool)], [EnginePeer.Id: EnginePeer.Presence]), NoError> in
             switch recent {
             case .disabled:
-                return .single(([], [:], [:]))
+                return Signal<([EnginePeer], [EnginePeer.Id: (Int32, Bool)], [EnginePeer.Id: EnginePeer.Presence]), NoError>.single(([], [:], [:]))
             case let .peers(peers):
                 return combineLatest(queue: .mainQueue(),
                     peers.filter {
@@ -293,7 +293,7 @@ public final class ChatListSearchRecentPeersNode: ASDisplayNode {
                         }
                         return result
                     }
-                    |> map { unreadCounts in
+                    |> map { (unreadCounts: [EnginePeer.Id: Int]) -> ([EnginePeer], [EnginePeer.Id: (Int32, Bool)], [EnginePeer.Id: EnginePeer.Presence]) in
                         var peers: [EnginePeer] = []
                         var unread: [EnginePeer.Id: (Int32, Bool)] = [:]
                         var presences: [EnginePeer.Id: EnginePeer.Presence] = [:]
@@ -329,7 +329,7 @@ public final class ChatListSearchRecentPeersNode: ASDisplayNode {
         
         let previous: Atomic<[ChatListSearchRecentPeersEntry]> = Atomic(value: [])
         let firstTime:Atomic<Bool> = Atomic(value: true)
-        peersDisposable.add((combineLatest(queue: .mainQueue(), recent, self.itemCustomWidthValuePromise.get(), self.themeAndStringsPromise.get()) |> deliverOnMainQueue).startStrict(next: { [weak self] peers, itemCustomWidth, themeAndStrings in
+        peersDisposable.add((combineLatest(queue: .mainQueue(), recent, self.itemCustomWidthValuePromise.get(), self.themeAndStringsPromise.get()) |> deliverOnMainQueue).startStrict(next: { [weak self] (peers: ([EnginePeer], [EnginePeer.Id: (Int32, Bool)], [EnginePeer.Id: EnginePeer.Presence]), itemCustomWidth: CGFloat?, themeAndStrings: (PresentationTheme, PresentationStrings)) in
             if let strongSelf = self {
                 var entries: [ChatListSearchRecentPeersEntry] = []
                 for peer in peers.0 {
