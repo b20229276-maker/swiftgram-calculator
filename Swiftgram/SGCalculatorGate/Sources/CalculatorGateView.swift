@@ -44,7 +44,10 @@ import Display
 /// - An operator key pressed when the expression already ends in an operator
 ///   replaces that operator.
 /// - Live preview: after every key except "=" the expression is evaluated
-///   (when it parses) and shown in the small grey preview label. This is a
+///   (when it parses) and shown in the small grey preview label — except
+///   when the expression is the secret code, a prefix of it, or an
+///   extension of it: the secret is never evaluated for display, so its
+///   result can never appear in the preview before "=" (or after). This is a
 ///   deliberate addition per the port spec — Android itself has NO live
 ///   preview: its `preview` TextView is written only by `onEquals` (the
 ///   expression, after a successful "="), `C` (""), the secret path ("") and
@@ -75,6 +78,11 @@ public final class CalculatorGateView: WindowCoveringView {
     private var expr: String = ""
     private var justEvaluated: Bool = false
 
+    /// Input cap, like a real calculator: bounds display truncation,
+    /// huge-literal Infinity states, and unary-minus recursion depth
+    /// from repeated "±" presses. Well above the secret code's length.
+    private static let maxExpressionLength = 32
+
     private static let rows: [[String]] = [
         ["C", "⌫", "%", "÷"],
         ["7", "8", "9", "×"],
@@ -86,8 +94,11 @@ public final class CalculatorGateView: WindowCoveringView {
     public override init(frame: CGRect) {
         super.init(frame: frame)
         self.backgroundColor = UIColor(red: 0x10 / 255.0, green: 0x10 / 255.0, blue: 0x14 / 255.0, alpha: 1.0)
+        // VoiceOver must not reach the Telegram UI underneath the gate.
+        self.accessibilityViewIsModal = true
 
         self.previewLabel.text = ""
+        self.previewLabel.isAccessibilityElement = false
         self.previewLabel.textColor = UIColor(red: 0x8A / 255.0, green: 0x8A / 255.0, blue: 0x94 / 255.0, alpha: 1.0)
         self.previewLabel.font = UIFont.systemFont(ofSize: 18.0)
         self.previewLabel.textAlignment = .right
@@ -175,6 +186,14 @@ public final class CalculatorGateView: WindowCoveringView {
     /// Called by the host after a successful unlock so the gate resets to a
     /// clean calculator (Android `openHidden` clears expr/preview/display).
     public func resetAfterUnlock() {
+        self.clearExpression()
+    }
+
+    /// Clears any typed expression. The host calls this when the app
+    /// enters the background while gated, so a partially (or fully) typed
+    /// secret code is neither still on screen on return nor visible in
+    /// the app-switcher snapshot.
+    public func clearExpression() {
         self.expr = ""
         self.previewLabel.text = ""
         self.setDisplay("0")
@@ -198,10 +217,17 @@ public final class CalculatorGateView: WindowCoveringView {
                 } else {
                     self.setDisplay(self.expr)
                 }
+            } else {
+                // Nothing to delete (e.g. after an error cleared expr):
+                // backspace returns to a clean "0" instead of leaving
+                // "خطأ" on screen.
+                self.previewLabel.text = ""
+                self.setDisplay("0")
             }
             self.justEvaluated = false
         case "±":
             self.flipTrailingNumberSign()
+            self.justEvaluated = false
         case "C":
             self.expr = ""
             self.previewLabel.text = ""
@@ -220,10 +246,14 @@ public final class CalculatorGateView: WindowCoveringView {
                 }
                 return
             }
-            if let last = self.expr.last, "+−×÷%".contains(last) {
+            if let last = self.expr.last, "+−×÷".contains(last), key != "%" {
+                // Operator-after-operator replaces. "%" is a postfix
+                // operator, never replaceable and never a replacement:
+                // "50%" then "+" appends ("50%+…"), it must not delete
+                // the percent; "5+" then "%" appends and errors on "=".
                 self.expr.removeLast()
                 self.expr.append(key)
-            } else {
+            } else if self.expr.count < Self.maxExpressionLength {
                 self.expr.append(key)
             }
             self.setDisplay(self.expr)
@@ -233,7 +263,9 @@ public final class CalculatorGateView: WindowCoveringView {
                 self.expr = ""
                 self.justEvaluated = false
             }
-            self.expr.append(key)
+            if self.expr.count < Self.maxExpressionLength {
+                self.expr.append(key)
+            }
             self.setDisplay(self.expr)
         }
         self.updatePreviewForKey(key)
@@ -246,7 +278,8 @@ public final class CalculatorGateView: WindowCoveringView {
     /// after a successful "=" the preview must keep showing the expression
     /// (Android `onEquals` line 225), and after the secret "=" it must stay
     /// "" — evaluating the secret expression there would display its value
-    /// (927368000002) in the preview.
+    /// value in the preview. `updatePreview` additionally suppresses
+    /// the preview for the secret code and its prefixes/extensions.
     private func updatePreviewForKey(_ key: String) {
         guard key != "=" else { return }
         self.updatePreview()
@@ -268,10 +301,25 @@ public final class CalculatorGateView: WindowCoveringView {
         guard start < end else { return }
         let number = String(self.expr[start..<end])
         let prefix = String(self.expr[..<start])
-        if number.hasPrefix("-") {
-            self.expr = prefix + String(number.dropFirst())
-        } else {
+        // Toggle, never accumulate (deep-04 M1): the trailing number scan
+        // stops at '-', so the sign lives at the end of `prefix`. Strip it
+        // only when it is a unary sign (start of expression, or right
+        // after an operator / '(') — a binary '−'/'-' in "5−3" must stay,
+        // and ± there inserts a unary '-' instead ("5−-3", which the
+        // evaluator parses). Repeated ± therefore alternates -5 / 5
+        // instead of building a "-----5" sign run.
+        if let sign = prefix.last, sign == "-" || sign == "\u{2212}" {
+            let beforeSign = prefix.dropLast()
+            if beforeSign.isEmpty || "+-\u{2212}×÷(".contains(beforeSign.last!) {
+                self.expr = String(beforeSign) + number
+                self.setDisplay(self.expr)
+                return
+            }
+        }
+        if self.expr.count < Self.maxExpressionLength {
             self.expr = prefix + "-" + number
+        } else {
+            return
         }
         self.setDisplay(self.expr)
     }
@@ -297,6 +345,7 @@ public final class CalculatorGateView: WindowCoveringView {
             self.expr = result
             self.justEvaluated = true
         } catch {
+            self.previewLabel.text = ""
             self.displayLabel.text = "خطأ"
             self.expr = ""
             self.justEvaluated = true
@@ -305,6 +354,15 @@ public final class CalculatorGateView: WindowCoveringView {
 
     private func updatePreview() {
         guard !self.expr.isEmpty else {
+            self.previewLabel.text = ""
+            return
+        }
+        // Never evaluate the secret code for the preview: while it is
+        // being typed (prefix), complete, or extended with more keys,
+        // the preview stays blank so its result is never displayed
+        // before "=" is pressed.
+        let compact = self.expr.replacingOccurrences(of: " ", with: "")
+        guard !CalculatorGate.shouldSuppressPreview(forCompactExpression: compact) else {
             self.previewLabel.text = ""
             return
         }

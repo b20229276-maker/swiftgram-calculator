@@ -104,8 +104,8 @@ jobs:
           team = env.get('APPLE_TEAM_ID', '').strip()
           if team and not re.fullmatch(r'[A-Z0-9]{10}', team):
               sys.exit('Invalid format for APPLE_TEAM_ID')
-          print('Team ID supplied:', 'yes (real, entitlements step will run)'
-                if team else 'no (placeholder used; entitlements step skipped)')
+          print('Team ID supplied:', 'yes (real team in embedded entitlements)'
+                if team else 'no (placeholder team XXXXXXXXXX in embedded entitlements; signer rewrites it)')
           versions = json.load(open('versions.json'))
           print('Tree versions:', versions)
           # Submodules must be populated by the checkout. In the local zip copy
@@ -224,7 +224,7 @@ jobs:
               'team_id': team if team else 'XXXXXXXXXX',
               'app_center_id': '0', 'is_internal_build': 'true',
               'is_appstore_build': 'false', 'appstore_id': '0',
-              'app_specific_url_scheme': 'tg', 'premium_iap_product_id': '',
+              'app_specific_url_scheme': 'sg', 'premium_iap_product_id': '',
               'enable_siri': False, 'enable_icloud': False, 'sg_config': '',
           }
           path = Path('build-input/swiftgram-ci-configuration.json')
@@ -379,7 +379,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import hashlib, json, plistlib, re, shutil, sys, zipfile
+          import json, plistlib, re, shutil, sys, zipfile
           from pathlib import Path
           candidates = [Path('bazel-bin/Telegram/Swiftgram.ipa'),
                         Path('build/artifacts/Swiftgram.ipa')]
@@ -402,39 +402,68 @@ jobs:
               exe = mains[0].rsplit('/', 1)[0] + '/' + info['CFBundleExecutable']
               if exe not in archive.namelist() or archive.getinfo(exe).file_size == 0:
                   sys.exit('Missing application executable')
+              # Calculator build (deep-08 H1): assert the exact extension
+              # set HERE, in the step that always runs. The entitlements
+              # step used to be the only place checking this, and it was
+              # skipped without a Team ID secret -- a wrong appex set
+              # (leak extensions re-embedded, or BroadcastUpload dropped)
+              # would have shipped green.
+              names = archive.namelist()
+              appex = sorted({n.split('/')[3] for n in names
+                              if re.match(r'Payload/[^/]+\.app/PlugIns/[^/]+\.appex/', n)})
+              if appex != ['BroadcastUploadExtension.appex']:
+                  sys.exit('Unexpected app extension set (want exactly '
+                           'BroadcastUploadExtension.appex): ' + repr(appex))
+              app_dir = mains[0].rsplit('/', 1)[0]
+              ext_info = plistlib.loads(archive.read(
+                  app_dir + '/PlugIns/BroadcastUploadExtension.appex/Info.plist'))
+              if ext_info.get('CFBundleIdentifier') != info['CFBundleIdentifier'] + '.BroadcastUpload':
+                  sys.exit('BroadcastUpload extension bundle id is not <app>.BroadcastUpload: '
+                           + str(ext_info.get('CFBundleIdentifier')))
+              if any('/Watch/' in n for n in names):
+                  sys.exit('IPA unexpectedly contains a Watch payload')
           target = Path('artifacts/Swiftgram-Calculator-unsigned.ipa')
           shutil.copyfile(ipa, target)
           target.chmod(0o644)
           manifest_path = Path('artifacts/build-manifest.json')
           manifest = json.loads(manifest_path.read_text())
-          manifest.update(ipa=target.name,
-                          sha256=hashlib.sha256(target.read_bytes()).hexdigest(),
-                          app=info, status='success')
+          # deep-08 H2: do NOT record sha256/status=success here -- the
+          # entitlements step rewrites the IPA in place after this, so a
+          # hash taken now would never match the shipped file. The
+          # finalize step after entitlements computes both.
+          manifest.pop('sha256', None)
+          manifest.update(ipa=target.name, app=info, status='collected',
+                          extensions=['BroadcastUploadExtension.appex'])
           manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
           print('Verified device IPA:', target.name)
           PY
 
-      # Only when a REAL Team ID secret is present. Ad-hoc signs the app and
-      # every extension with the app-group entitlement (group.<bundle_id>),
-      # because re-signing tools read the app group from the binaries: without
-      # it the app cannot find its shared container and the extensions cannot
-      # see the account (AyuGram ci/ayugram_sideload.py mechanism).
-      # Skipped without a Team ID; the IPA from the previous step is still
-      # uploaded, and AltStore/SideStore re-signing replaces these entitlements.
-      - name: Embed sideload entitlements (only with a real Team ID)
+      # ALWAYS embed (deep-07 finding 1.2): ad-hoc signs the app and the
+      # BroadcastUpload extension with the app-group entitlement
+      # (group.<bundle_id>) plus keychain-access-groups, because
+      # re-signing tools read the requested entitlements from the
+      # binaries -- an IPA requesting nothing gives the signer nothing
+      # to preserve, and the app then cannot find its shared container.
+      # Without a real Team ID secret a placeholder team (XXXXXXXXXX) is
+      # used; the signer rewrites the team anyway. Caveat (deep-07):
+      # if a signer stamps the group verbatim and its profile forbids
+      # it, install fails loudly (0xe8008015) instead of silently --
+      # better diagnostics, and the sandbox fallback covers the
+      # group-dropped case at runtime.
+      - name: Embed sideload entitlements (always; placeholder team without a secret)
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          if [ -z "${APPLE_TEAM_ID:-}" ]; then echo "No Team ID secret — skipping entitlements."; exit 0; fi
           python3 - <<'PY'
           import plistlib, subprocess, sys, tempfile, zipfile
           from pathlib import Path
-          REQUIRED = ['ShareExtension', 'NotificationContentExtension',
-                      'NotificationServiceExtension', 'IntentsExtension',
-                      'WidgetExtension', 'BroadcastUploadExtension']
+          # Calculator build embeds only BroadcastUploadExtension; Share,
+          # NotificationContent/Service, Intents and Widget are deliberately
+          # not packaged (calculator-gate bypass surfaces / notifications off).
+          REQUIRED = ['BroadcastUploadExtension']
           ipa = Path('artifacts/Swiftgram-Calculator-unsigned.ipa')
-          team = __import__('os').environ['APPLE_TEAM_ID'].strip()
+          team = __import__('os').environ.get('APPLE_TEAM_ID', '').strip() or 'XXXXXXXXXX'
           def run(args, capture=False):
               return subprocess.run(args, check=True, text=True,
                   stdout=subprocess.PIPE if capture else None).stdout
@@ -454,14 +483,20 @@ jobs:
               bundle_id = plistlib.loads((app / 'Info.plist').read_bytes())['CFBundleIdentifier']
               group = 'group.' + bundle_id
               plugins = sorted((app / 'PlugIns').glob('*.appex'))
-              names = [p.stem for p in plugins]
-              missing = [r for r in REQUIRED if not any(n.startswith(r) for n in names)]
-              if missing:
-                  sys.exit('IPA is missing app extensions: ' + ', '.join(missing))
+              names = [p.name for p in plugins]
+              if names != [r + '.appex' for r in REQUIRED]:
+                  sys.exit('Unexpected app extension set: ' + repr(names))
               def entitlements(bid):
+                  # keychain-access-groups (deep-03 H1 / deep-07 §6): the
+                  # private team group plus the team-independent app
+                  # group, which is where the stock passcode and the
+                  # hidden-passcode/pattern records live. Without this
+                  # fragment those records depend on the signer
+                  # inventing the group from application-groups alone.
                   return {'application-identifier': team + '.' + bid,
                           'com.apple.developer.team-identifier': team,
-                          'com.apple.security.application-groups': [group]}
+                          'com.apple.security.application-groups': [group],
+                          'keychain-access-groups': [team + '.' + bid, group]}
               code = [p for p in app.rglob('*')
                       if p.suffix == '.framework' or (p.suffix == '.dylib' and p.is_file())]
               for p in sorted(code, key=lambda x: len(x.parts), reverse=True):
@@ -479,10 +514,40 @@ jobs:
                   got = plistlib.loads(out) if out else {}
                   assert got.get('com.apple.security.application-groups') == [group], \
                       'App group entitlement was not embedded: ' + bundle.name
+                  assert group in (got.get('keychain-access-groups') or []), \
+                      'Keychain access group was not embedded: ' + bundle.name
               rebuilt = work / 'rebuilt.ipa'
               run(['ditto', '-c', '-k', '--norsrc', str(root), str(rebuilt)])
               ipa.write_bytes(rebuilt.read_bytes())
-          print('Sideload entitlements embedded (team ID from secret)')
+          print('Sideload entitlements embedded (team:', team + ')')
+          PY
+
+      # deep-08 H2: manifest status/sha256 are finalized only now, after
+      # the entitlements step has rewritten the IPA, so the hash always
+      # matches the shipped file and 'success' means the whole pipeline
+      # (collect + appex assertion + entitlements) passed.
+      - name: Finalize build manifest
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          ipa = Path('artifacts/Swiftgram-Calculator-unsigned.ipa')
+          if not ipa.is_file():
+              raise SystemExit('Finalize: IPA missing after entitlements step')
+          manifest_path = Path('artifacts/build-manifest.json')
+          manifest = json.loads(manifest_path.read_text())
+          manifest.update(
+              status='success',
+              sha256=hashlib.sha256(ipa.read_bytes()).hexdigest(),
+              ipa_size_bytes=ipa.stat().st_size,
+              entitlements_embedded=True,
+              entitlements_team='secret' if os.environ.get('APPLE_TEAM_ID', '').strip() else 'placeholder',
+          )
+          manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
+          print('Manifest finalized: status=success sha256=' + manifest['sha256'])
           PY
 
       # Both the success and the failure path save the cache, so the next run
@@ -495,17 +560,10 @@ jobs:
           path: ~/telegram-bazel-cache
           key: bazel-${{ github.ref_name }}-${{ github.run_id }}
 
-      - name: Save build artifact
-        if: ${{ always() }}
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with:
-          name: swiftgram-calculator-unsigned-${{ env.BUILD_NUMBER }}
-          path: |
-            artifacts/*.ipa
-            artifacts/build-manifest.json
-          if-no-files-found: warn
-          retention-days: 7
-
+      # Cleanup runs BEFORE upload so the manifest correction below is in
+      # the uploaded file (deep-08 H2: it used to run after upload, and
+      # setdefault() made it a no-op anyway -- failed builds uploaded a
+      # manifest saying 'running' in a success-style artifact).
       - name: Remove generated credential files and restore patched files
         if: ${{ always() }}
         run: |
@@ -518,8 +576,35 @@ jobs:
           import json
           from pathlib import Path
           p = Path('artifacts/build-manifest.json')
-          if p.exists():
-              m = json.loads(p.read_text())
-              m.setdefault('status', 'failed')
-              p.write_text(json.dumps(m, indent=2) + '\n')
+          try:
+              if p.exists():
+                  m = json.loads(p.read_text())
+                  if m.get('status') != 'success':
+                      m['status'] = 'failed'
+                      m.pop('sha256', None)
+                  p.write_text(json.dumps(m, indent=2) + '\n')
+          except Exception as error:
+              print('Manifest status correction skipped:', error)
           PY
+
+      - name: Save build artifact
+        if: ${{ success() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: swiftgram-calculator-unsigned-${{ env.BUILD_NUMBER }}
+          path: |
+            artifacts/*.ipa
+            artifacts/build-manifest.json
+          if-no-files-found: error
+          retention-days: 7
+
+      # Failed builds upload diagnostics only -- manifest, never an IPA --
+      # under a name that cannot be mistaken for a good build.
+      - name: Save failure diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: swiftgram-calculator-FAILED-${{ env.BUILD_NUMBER || github.run_number }}
+          path: artifacts/build-manifest.json
+          if-no-files-found: warn
+          retention-days: 7

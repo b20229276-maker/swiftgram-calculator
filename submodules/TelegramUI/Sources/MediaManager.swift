@@ -252,24 +252,16 @@ public final class MediaManagerImpl: NSObject, MediaManager {
                     
                     var artwork: SharedMediaPlaybackAlbumArt?
                     
-                    switch displayData {
-                        case let .music(title, performer, artworkValue, _, _):
-                            artwork = artworkValue
-                            
-                            let titleText: String = title ?? presentationData.strings.MediaPlayer_UnknownTrack
-                            let subtitleText: String = performer ?? presentationData.strings.MediaPlayer_UnknownArtist
-                            
-                            nowPlayingInfo[MPMediaItemPropertyTitle] = titleText
-                            nowPlayingInfo[MPMediaItemPropertyArtist] = subtitleText
-                        case let .voice(author, _):
-                            let titleText: String = author?.debugDisplayTitle ?? ""
-                            
-                            nowPlayingInfo[MPMediaItemPropertyTitle] = titleText
-                        case let .instantVideo(author, _, _):
-                            let titleText: String = author?.debugDisplayTitle ?? ""
-                            
-                            nowPlayingInfo[MPMediaItemPropertyTitle] = titleText
-                    }
+                    // Calculator disguise: Now Playing (lock screen /
+                    // Control Center / CarPlay) must never show a sender,
+                    // track, performer or artwork. The gate re-locks on
+                    // backgrounding, so any background playback is gated;
+                    // publish generic metadata unconditionally rather than
+                    // racing gate transitions. Remote commands stay live
+                    // (they reveal nothing with generic metadata).
+                    _ = displayData
+                    artwork = nil
+                    nowPlayingInfo[MPMediaItemPropertyTitle] = "الحاسبة"
                     
                     globalControlsArtwork.set(.single(artwork.flatMap({ (account, $0) })))
                     

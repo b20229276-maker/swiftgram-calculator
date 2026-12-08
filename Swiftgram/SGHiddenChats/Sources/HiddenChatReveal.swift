@@ -164,33 +164,57 @@ public enum HiddenChatHideActions {
     ///   - passcodeManager: gates the write while the list is locked.
     public static func menuAction(forPeerIdValue peerIdValue: Int64,
                                   store: HiddenChatStore,
+                                  accountPeerIdValue: Int64? = nil,
                                   passcodeManager: HiddenChatPasscodeManager = .shared) -> HiddenChatHideMenuAction {
+        // isHidden reads the filter index, so the title is correct even
+        // while the passcode session is locked (audit 08-F11).
         let isHidden = store.isHidden(peerIdValue: peerIdValue)
         return HiddenChatHideMenuAction(
             title: isHidden ? "Unhide chat" : "Hide chat",
             hides: !isHidden,
             perform: { presenter in
                 Self.performHide(!isHidden, peerIdValue: peerIdValue, store: store,
+                                accountPeerIdValue: accountPeerIdValue,
                                 passcodeManager: passcodeManager, presenter: presenter)
             }
         )
     }
 
-    /// Hide/unhide one dialog. If a passcode is set but the session is
-    /// locked, the passcode is prompted first: the store refuses writes
-    /// while the cryptor is `.locked` (R3 fix in `HiddenChatStore` — it
-    /// used to fall back to cleartext), so without the prompt the write
-    /// would silently fail. When no passcode is set, or the session is
-    /// already unlocked, the write happens immediately.
+    /// Hide/unhide one dialog.
+    /// - Saved Messages (`accountPeerIdValue`) can never be hidden.
+    /// - Hiding with NO passcode set requires setting one first
+    ///   (audit 08-F4: pre-passcode hiding was revealable by anyone
+    ///   choosing their own PIN). Unhiding never requires setup.
+    /// - With a passcode set but session locked, prompt first.
+    /// - Completion reports the ACTUAL resulting state (08-F11).
     public static func performHide(_ hide: Bool,
                                    peerIdValue: Int64,
                                    store: HiddenChatStore,
+                                   accountPeerIdValue: Int64? = nil,
                                    passcodeManager: HiddenChatPasscodeManager = .shared,
                                    presenter: UIViewController,
                                    completion: ((Bool) -> Void)? = nil) {
-        guard passcodeManager.hasPasscode, !passcodeManager.isSessionUnlocked else {
+        if hide, let accountPeerIdValue, peerIdValue == accountPeerIdValue {
+            completion?(false)
+            return
+        }
+        let apply: () -> Void = {
             _ = store.setHidden(hide, peerIdValue: peerIdValue)
-            completion?(true)
+            completion?(store.isHidden(peerIdValue: peerIdValue) == hide)
+        }
+        if hide, !passcodeManager.hasPasscode {
+            let setup = HiddenChatPasscodeSetupViewController(manager: passcodeManager, mode: .setup, store: store) { result in
+                if result == .done {
+                    apply()
+                } else {
+                    completion?(false)
+                }
+            }
+            presenter.present(setup, animated: true)
+            return
+        }
+        guard passcodeManager.hasPasscode, !passcodeManager.isSessionUnlocked else {
+            apply()
             return
         }
         let prompt = HiddenChatPasscodePromptViewController(manager: passcodeManager) { result in
@@ -198,8 +222,7 @@ public enum HiddenChatHideActions {
                 completion?(false)
                 return
             }
-            _ = store.setHidden(hide, peerIdValue: peerIdValue)
-            completion?(true)
+            apply()
         }
         presenter.present(prompt, animated: true)
     }
@@ -266,7 +289,7 @@ public final class HiddenChatListViewController: UITableViewController {
         )
         NotificationCenter.default.addObserver(
             self, selector: #selector(self.storeDidChange),
-            name: HiddenChatStore.didChangeNotification, object: self.store
+            name: HiddenChatStore.didChangeNotification, object: nil
         )
         self.reload()
     }

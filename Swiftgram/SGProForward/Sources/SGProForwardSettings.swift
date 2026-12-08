@@ -2,31 +2,18 @@ import Foundation
 
 /// Persisted settings for Pro Forward and for the in-app toast/banner.
 ///
-/// Source of truth for the values. Persistence here is module-local
-/// (`UserDefaults`, `sg.proForward.*` / `sg.toastBanner.*` keys) so this
-/// module stays dependency-free. Worker 3 owns
-/// `SGSimpleSettings/Sources/SimpleSettings.swift` and the settings UI;
-/// `analysis/patches/w15-SimpleSettings.patch.txt` proposes the matching
-/// keys there (`proForwardHideNamesDefault`, `proForwardShowDirectButton`,
-/// `proForwardConfirmDirect`, toast-banner keys). Worker 3 has now landed
-/// those keys in `SGSimpleSettings` (`SGSimpleSettings.proForwardConfirmDirect`,
-/// key `proForwardConfirmDirect`). The single adopted name for this setting
-/// is `proForwardConfirmDirect` — the old module-local property name
-/// `confirmDirectForwarding` no longer exists as a code identifier anywhere
-/// in the tree (it survives only inside the preserved UserDefaults key
-/// string `sg.proForward.confirmDirectForwarding`, see below).
-/// Delegation is still DEFERRED: this module's BUILD is deliberately
-/// dependency-free (`deps = []`), so the store cannot import
-/// `SGSimpleSettings` yet. Until a follow-up adds that dependency and makes
-/// this store delegate, the local key below (`sg.proForward.
-/// confirmDirectForwarding`, raw value kept verbatim so existing user values
-/// survive) remains the live source of truth for in-module readers
-/// (`SGProForwardPlanner`), and the settings UI must write exactly ONE store
-/// per toggle — never both `SGSimpleSettings.proForwardConfirmDirect` and
-/// this store for the same toggle. Once delegation lands, this local key
-/// becomes the migration source only: load() must first copy any value found
-/// under it into `SGSimpleSettings.proForwardConfirmDirect`, then delete it,
-/// so two live copies never exist.
+/// Single source of truth (audit D10-02/F6): the `SGSimpleSettings`
+/// keys `proForwardHideNamesDefault`, `proForwardShowDirectButton`,
+/// `proForwardConfirmDirect` and the toast scalar keys
+/// `toastBannerPosition`/`toastBannerMargin`/`toastBannerType`/
+/// `toastBannerTimeoutSeconds`, all in `UserDefaults.standard`. This
+/// store reads/writes those exact key strings directly (no import, so
+/// the module stays dependency-free); the settings UI writes the same
+/// keys through `SGSimpleSettings`, and backup snapshots them. The old
+/// module-local `sg.proForward.*` keys and the `sg.toastBanner.json`
+/// blob are migrated into these keys and deleted by
+/// `SGSimpleSettings.migrateLegacyDualStores()` — two live copies must
+/// never exist again.
 ///
 /// Defaults mirror the Android mod's behaviour as evidenced in
 /// `APK_FEATURE_INVENTORY.md` §3.4:
@@ -73,33 +60,19 @@ public struct SGProForwardSettings: Codable, Equatable {
     }
 }
 
-/// Module-local `UserDefaults` persistence for `SGProForwardSettings`.
-///
-/// Kept separate from `SGSimpleSettings` on purpose (see the header doc
-/// on `SGProForwardSettings`): this module must not import
-/// `SGSimpleSettings`, and Worker 3 must not be blocked on this module.
-/// DELEGATION DEFERRED: `SGSimpleSettings.proForwardConfirmDirect` now
-/// exists, but this store still reads/writes the local key below because
-/// `SGProForward/BUILD` has `deps = []` and no `SGSimpleSettings`
-/// dependency exists to delegate through. Do NOT write both stores for
-/// one toggle. Follow-up: add the dependency in BUILD, make `load()`/
-/// `save()` delegate to `SGSimpleSettings.shared.proForwardConfirmDirect`,
-/// migrate any value found under `sg.proForward.confirmDirectForwarding`
-/// into it, then delete the local key — two live copies must not exist.
+/// `UserDefaults` persistence for `SGProForwardSettings` over the
+/// unified `SGSimpleSettings` keys (see the header note). Missing keys
+/// fall back to the registered defaults (all three Pro Forward booleans
+/// default to true, so absence must not read as false).
 public final class SGProForwardSettingsStore {
     public enum Key: String, CaseIterable {
-        case proForwardHideNamesDefault = "sg.proForward.hideNamesDefault"
-        case showDirectForwardButton = "sg.proForward.showDirectForwardButton"
-        // Raw value kept verbatim as the migration source for
-        // SGSimpleSettings.proForwardConfirmDirect: renaming the case
-        // must NOT change the stored string, or existing user values
-        // would be lost. Delete this key only as part of the delegation
-        // follow-up described on SGProForwardSettings above.
-        case proForwardConfirmDirect = "sg.proForward.confirmDirectForwarding"
-        // Toast/banner keys live on SGToastBannerSettingsStore; the whole
-        // SGToastBannerSettings value is also stored as JSON under this key
-        // so backup/restore can move one blob.
-        case toastBannerJSON = "sg.toastBanner.json"
+        case proForwardHideNamesDefault = "proForwardHideNamesDefault"
+        case showDirectForwardButton = "proForwardShowDirectButton"
+        case proForwardConfirmDirect = "proForwardConfirmDirect"
+        case toastBannerPosition = "toastBannerPosition"
+        case toastBannerMargin = "toastBannerMargin"
+        case toastBannerType = "toastBannerType"
+        case toastBannerTimeoutSeconds = "toastBannerTimeoutSeconds"
     }
 
     private let userDefaults: UserDefaults
@@ -119,9 +92,17 @@ public final class SGProForwardSettingsStore {
         if userDefaults.object(forKey: Key.proForwardConfirmDirect.rawValue) != nil {
             settings.proForwardConfirmDirect = userDefaults.bool(forKey: Key.proForwardConfirmDirect.rawValue)
         }
-        if let data = userDefaults.data(forKey: Key.toastBannerJSON.rawValue),
-           let decoded = try? JSONDecoder().decode(SGToastBannerSettings.self, from: data) {
-            settings.toastBanner = decoded
+        if let position = SGToastBannerPosition(rawValue: userDefaults.string(forKey: Key.toastBannerPosition.rawValue) ?? "") {
+            settings.toastBanner.position = position
+        }
+        if userDefaults.object(forKey: Key.toastBannerMargin.rawValue) != nil {
+            settings.toastBanner.margin = userDefaults.double(forKey: Key.toastBannerMargin.rawValue)
+        }
+        if let type = SGToastBannerType(rawValue: userDefaults.string(forKey: Key.toastBannerType.rawValue) ?? "") {
+            settings.toastBanner.type = type
+        }
+        if userDefaults.object(forKey: Key.toastBannerTimeoutSeconds.rawValue) != nil {
+            settings.toastBanner.timeoutSeconds = userDefaults.double(forKey: Key.toastBannerTimeoutSeconds.rawValue)
         }
         return settings
     }
@@ -130,9 +111,10 @@ public final class SGProForwardSettingsStore {
         userDefaults.set(settings.proForwardHideNamesDefault, forKey: Key.proForwardHideNamesDefault.rawValue)
         userDefaults.set(settings.showDirectForwardButton, forKey: Key.showDirectForwardButton.rawValue)
         userDefaults.set(settings.proForwardConfirmDirect, forKey: Key.proForwardConfirmDirect.rawValue)
-        if let data = try? JSONEncoder().encode(settings.toastBanner) {
-            userDefaults.set(data, forKey: Key.toastBannerJSON.rawValue)
-        }
+        userDefaults.set(settings.toastBanner.position.rawValue, forKey: Key.toastBannerPosition.rawValue)
+        userDefaults.set(settings.toastBanner.margin, forKey: Key.toastBannerMargin.rawValue)
+        userDefaults.set(settings.toastBanner.type.rawValue, forKey: Key.toastBannerType.rawValue)
+        userDefaults.set(settings.toastBanner.timeoutSeconds, forKey: Key.toastBannerTimeoutSeconds.rawValue)
     }
 
     /// Removes every key this store owns. Used by "Reset settings".

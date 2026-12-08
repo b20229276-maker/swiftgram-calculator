@@ -52,11 +52,24 @@ public final class HiddenChatLockManager: @unchecked Sendable {
 
     private let userDefaults: UserDefaults
     private let lock = NSLock()
-    /// peerIdValue → unlock expiry (unix time). Memory only.
-    private var sessionUnlocks: [Int64: TimeInterval] = [:]
+    /// (accountId, peerIdValue) → unlock expiry. Memory only. Keyed by
+    /// account too: unlocking a peer on one account must not unlock the
+    /// same peer id on another (audit 08-F9).
+    private struct SessionKey: Hashable {
+        var accountId: Int64
+        var peerIdValue: Int64
+    }
+    private var sessionUnlocks: [SessionKey: TimeInterval] = [:]
+    private var backgroundObserver: NSObjectProtocol?
 
     public init(userDefaults: UserDefaults? = nil) {
-        self.userDefaults = userDefaults ?? UserDefaults(suiteName: sgAppGroupIdentifier()) ?? .standard
+        self.userDefaults = userDefaults ?? sgAppGroupUserDefaults()
+        // Audit 08-F3: drop session unlocks on backgrounding.
+        self.backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil
+        ) { [weak self] _ in
+            self?.lockAllSessions()
+        }
     }
 
     public static func key(forAccountId accountId: Int64) -> String {
@@ -87,7 +100,7 @@ public final class HiddenChatLockManager: @unchecked Sendable {
         } else {
             changed = set.remove(peerIdValue) != nil
             // Unlocking the flag also drops any session unlock for it.
-            self.sessionUnlocks.removeValue(forKey: peerIdValue)
+            self.sessionUnlocks.removeValue(forKey: SessionKey(accountId: accountId, peerIdValue: peerIdValue))
         }
         if changed {
             self.writeLocked(set, accountId: accountId)
@@ -99,24 +112,25 @@ public final class HiddenChatLockManager: @unchecked Sendable {
 
     /// True when the passcode was entered for this chat within
     /// `sessionUnlockDuration` and it has not been re-locked since.
-    public func isUnlockedInSession(peerIdValue: Int64) -> Bool {
+    public func isUnlockedInSession(peerIdValue: Int64, accountId: Int64) -> Bool {
         self.lock.lock()
         defer { self.lock.unlock() }
-        guard let expiry = self.sessionUnlocks[peerIdValue] else {
+        let key = SessionKey(accountId: accountId, peerIdValue: peerIdValue)
+        guard let expiry = self.sessionUnlocks[key] else {
             return false
         }
         if expiry < Date().timeIntervalSince1970 {
-            self.sessionUnlocks.removeValue(forKey: peerIdValue)
+            self.sessionUnlocks.removeValue(forKey: key)
             return false
         }
         return true
     }
 
     /// Record a successful passcode entry for this chat.
-    public func markUnlockedInSession(peerIdValue: Int64) {
+    public func markUnlockedInSession(peerIdValue: Int64, accountId: Int64) {
         self.lock.lock()
         defer { self.lock.unlock() }
-        self.sessionUnlocks[peerIdValue] = Date().timeIntervalSince1970 + Self.sessionUnlockDuration
+        self.sessionUnlocks[SessionKey(accountId: accountId, peerIdValue: peerIdValue)] = Date().timeIntervalSince1970 + Self.sessionUnlockDuration
     }
 
     /// Drop all in-memory unlocks (app background, explicit "lock now").
@@ -151,6 +165,22 @@ public final class HiddenChatLockManager: @unchecked Sendable {
     }
 }
 
+/// Presentation guard (deep-04 M5): walk to the topmost presented
+/// controller so a prompt is never presented from a controller that is
+/// already presenting (UIKit drops that), and refuse when a passcode
+/// prompt/setup is already on screen (double-tap must not stack two).
+private func sgPasscodePresenter(_ presenter: UIViewController) -> UIViewController? {
+    var top = presenter
+    while let presented = top.presentedViewController, !presented.isBeingDismissed {
+        top = presented
+    }
+    if top is HiddenChatPasscodePromptViewController
+        || top is HiddenChatPasscodeSetupViewController {
+        return nil
+    }
+    return top
+}
+
 // MARK: - Open gate
 
 /// The single choke point for opening a locked chat. Every chat-open path
@@ -174,8 +204,11 @@ public enum HiddenChatLockGate {
                                presenter: UIViewController,
                                proceed: @escaping () -> Void) {
         guard lockManager.isLocked(peerIdValue: peerIdValue, accountId: accountId),
-              !lockManager.isUnlockedInSession(peerIdValue: peerIdValue) else {
+              !lockManager.isUnlockedInSession(peerIdValue: peerIdValue, accountId: accountId) else {
             proceed()
+            return
+        }
+        guard let presenter = sgPasscodePresenter(presenter) else {
             return
         }
         if !passcodeManager.hasPasscode {
@@ -185,9 +218,9 @@ public enum HiddenChatLockGate {
                 preferredStyle: .alert
             )
             alert.addAction(UIAlertAction(title: "Set Passcode", style: .default, handler: { _ in
-                let setup = HiddenChatPasscodeSetupViewController(manager: passcodeManager, mode: .setup) { result in
+                let setup = HiddenChatPasscodeSetupViewController(manager: passcodeManager, mode: .setup, store: HiddenChatStore(accountId: accountId, cryptor: passcodeManager.cryptor)) { result in
                     if result == .done {
-                        lockManager.markUnlockedInSession(peerIdValue: peerIdValue)
+                        lockManager.markUnlockedInSession(peerIdValue: peerIdValue, accountId: accountId)
                         proceed()
                     }
                 }
@@ -201,10 +234,198 @@ public enum HiddenChatLockGate {
             guard result == .authenticated else {
                 return
             }
-            lockManager.markUnlockedInSession(peerIdValue: peerIdValue)
+            lockManager.markUnlockedInSession(peerIdValue: peerIdValue, accountId: accountId)
             proceed()
         }
         presenter.present(prompt, animated: true)
+    }
+}
+
+// MARK: - Central open/profile gate (audit deep-06 D1; Worker I2a)
+
+/// The single fail-closed gate every chat-open / profile-open choke point
+/// must run before showing a peer: navigation (`navigateToChatController`),
+/// deep links (`openResolvedUrl`, `navigateToChat(accountId:…)`),
+/// notification/widget entry (which funnel into those), and the
+/// synchronous controller factories (which use `isBlocked` and refuse).
+///
+/// A peer is blocked when either:
+/// * it is HIDDEN in this account (locked-safe filter index,
+///   `HiddenChatStore.isHiddenForFiltering`) and the hidden-chats passcode
+///   session is not unlocked, or
+/// * it carries the per-chat LOCK flag and has not been unlocked in
+///   session (deep-link/notification/widget opens previously bypassed
+///   the lock gate that only chat-list/search/contacts taps ran).
+///
+/// Rules:
+/// * The account's own peer (Saved Messages) is never blocked.
+/// * Reveal flow is unaffected: long-press Settings + PIN unlocks the
+///   session, so opening from the hidden list proceeds immediately
+///   (the list's own lock gate marks a locked chat unlocked first).
+/// * Hidden + NO passcode set (legacy state; hiding now requires setting
+///   one first) refuses silently — offering passcode *setup* here would
+///   let whoever is holding the phone choose a PIN and open the chat.
+///   The owner sets a passcode via the reveal gesture / settings, which
+///   unlocks the session.
+/// * Locked-only + no passcode keeps the pre-existing
+///   `HiddenChatLockGate` behaviour (offer setup), since a visible
+///   locked chat is not a secret.
+/// * No presenter, or a passcode prompt already on screen: refuse
+///   (fail closed) rather than stacking prompts or proceeding.
+/// * One successful prompt unlocks the hidden session (manager) and
+///   marks every gated peer lock-unlocked, so the chat and its profile
+///   do not prompt twice for the same credential.
+public enum HiddenChatOpenGate {
+
+    public static func isBlocked(peerIdValues: [Int64],
+                                 accountId: Int64,
+                                 accountPeerIdValue: Int64? = nil,
+                                 passcodeManager: HiddenChatPasscodeManager = .shared,
+                                 lockManager: HiddenChatLockManager = .shared) -> Bool {
+        let hiddenSessionUnlocked = passcodeManager.hasPasscode && passcodeManager.isSessionUnlocked
+        for peerIdValue in peerIdValues {
+            if let accountPeerIdValue, peerIdValue == accountPeerIdValue {
+                continue
+            }
+            if !hiddenSessionUnlocked,
+               HiddenChatStore.isHiddenForFiltering(peerIdValue: peerIdValue, accountId: accountId) {
+                return true
+            }
+            if lockManager.isLocked(peerIdValue: peerIdValue, accountId: accountId),
+               !lockManager.isUnlockedInSession(peerIdValue: peerIdValue, accountId: accountId) {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func isBlocked(peerIdValue: Int64,
+                                 accountId: Int64,
+                                 accountPeerIdValue: Int64? = nil,
+                                 passcodeManager: HiddenChatPasscodeManager = .shared,
+                                 lockManager: HiddenChatLockManager = .shared) -> Bool {
+        return self.isBlocked(peerIdValues: [peerIdValue],
+                              accountId: accountId,
+                              accountPeerIdValue: accountPeerIdValue,
+                              passcodeManager: passcodeManager,
+                              lockManager: lockManager)
+    }
+
+    /// Runs `proceed` immediately when nothing is blocked; otherwise
+    /// presents the hidden-chats passcode prompt from `presenter`
+    /// (walked to its topmost presented controller) and runs `proceed`
+    /// only on authentication. Cancel / no presenter / no passcode for a
+    /// hidden peer: `proceed` never runs and nothing is shown beyond
+    /// the prompt itself.
+    public static func gateOpen(peerIdValues: [Int64],
+                                accountId: Int64,
+                                accountPeerIdValue: Int64? = nil,
+                                passcodeManager: HiddenChatPasscodeManager = .shared,
+                                lockManager: HiddenChatLockManager = .shared,
+                                presenter: UIViewController?,
+                                proceed: @escaping () -> Void) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async {
+                self.gateOpen(peerIdValues: peerIdValues,
+                              accountId: accountId,
+                              accountPeerIdValue: accountPeerIdValue,
+                              passcodeManager: passcodeManager,
+                              lockManager: lockManager,
+                              presenter: presenter,
+                              proceed: proceed)
+            }
+            return
+        }
+        let gatedPeerIdValues = peerIdValues.filter { peerIdValue in
+            if let accountPeerIdValue, peerIdValue == accountPeerIdValue {
+                return false
+            }
+            return true
+        }
+        guard self.isBlocked(peerIdValues: gatedPeerIdValues,
+                             accountId: accountId,
+                             accountPeerIdValue: accountPeerIdValue,
+                             passcodeManager: passcodeManager,
+                             lockManager: lockManager) else {
+            proceed()
+            return
+        }
+        guard let presenter else {
+            return
+        }
+        if !passcodeManager.hasPasscode {
+            // Hidden peer with no passcode: refuse silently (see header).
+            // Locked-only peer: pre-existing setup-offer behaviour.
+            let anyHidden = gatedPeerIdValues.contains { peerIdValue in
+                HiddenChatStore.isHiddenForFiltering(peerIdValue: peerIdValue, accountId: accountId)
+            }
+            guard !anyHidden, let firstPeerIdValue = gatedPeerIdValues.first else {
+                return
+            }
+            HiddenChatLockGate.gateOpen(peerIdValue: firstPeerIdValue,
+                                        accountId: accountId,
+                                        passcodeManager: passcodeManager,
+                                        lockManager: lockManager,
+                                        presenter: presenter,
+                                        proceed: proceed)
+            return
+        }
+        // The presenter may be a navigation stack's top controller
+        // while a modal is presented by the stack itself (or a
+        // parent), so resolve the deepest presented controller
+        // reachable from any of those, preferring one in a window.
+        var topPresenter = presenter
+        var candidates: [UIViewController] = [presenter]
+        if let navigationController = presenter.navigationController {
+            candidates.append(navigationController)
+        }
+        if let parent = presenter.parent {
+            candidates.append(parent)
+        }
+        if let rootViewController = presenter.view.window?.rootViewController {
+            candidates.append(rootViewController)
+        }
+        for candidate in candidates {
+            var resolved = candidate
+            while let presented = resolved.presentedViewController, !presented.isBeingDismissed {
+                resolved = presented
+            }
+            if resolved.view.window != nil {
+                topPresenter = resolved
+                break
+            }
+            topPresenter = resolved
+        }
+        if topPresenter is HiddenChatPasscodePromptViewController
+            || topPresenter is HiddenChatPasscodeSetupViewController {
+            return
+        }
+        let prompt = HiddenChatPasscodePromptViewController(manager: passcodeManager) { result in
+            guard result == .authenticated else {
+                return
+            }
+            for peerIdValue in gatedPeerIdValues {
+                lockManager.markUnlockedInSession(peerIdValue: peerIdValue, accountId: accountId)
+            }
+            proceed()
+        }
+        topPresenter.present(prompt, animated: true)
+    }
+
+    public static func gateOpen(peerIdValue: Int64,
+                                accountId: Int64,
+                                accountPeerIdValue: Int64? = nil,
+                                passcodeManager: HiddenChatPasscodeManager = .shared,
+                                lockManager: HiddenChatLockManager = .shared,
+                                presenter: UIViewController?,
+                                proceed: @escaping () -> Void) {
+        self.gateOpen(peerIdValues: [peerIdValue],
+                      accountId: accountId,
+                      accountPeerIdValue: accountPeerIdValue,
+                      passcodeManager: passcodeManager,
+                      lockManager: lockManager,
+                      presenter: presenter,
+                      proceed: proceed)
     }
 }
 
@@ -235,7 +456,23 @@ public enum HiddenChatLockActions {
             title: isLocked ? "Unlock chat" : "Lock chat",
             locks: !isLocked,
             perform: { presenter in
-                if isLocked {
+                // Presentation guard (deep-04 M5), as in gateOpen. Locking
+                // (the else branch) presents nothing and stays unguarded.
+                let effectivePresenter = isLocked ? sgPasscodePresenter(presenter) : presenter
+                guard let effectivePresenter else {
+                    return
+                }
+                if isLocked, !passcodeManager.hasPasscode {
+                    // No passcode exists: the flag must not be stuck
+                    // (08-F9). Setting one up (with the account store)
+                    // then removes the lock.
+                    let setup = HiddenChatPasscodeSetupViewController(manager: passcodeManager, mode: .setup, store: HiddenChatStore(accountId: accountId, cryptor: passcodeManager.cryptor)) { result in
+                        if result == .done {
+                            _ = lockManager.setLocked(false, peerIdValue: peerIdValue, accountId: accountId)
+                        }
+                    }
+                    effectivePresenter.present(setup, animated: true)
+                } else if isLocked {
                     // Removing the lock needs the passcode.
                     let prompt = HiddenChatPasscodePromptViewController(manager: passcodeManager) { result in
                         guard result == .authenticated else {
@@ -243,7 +480,7 @@ public enum HiddenChatLockActions {
                         }
                         _ = lockManager.setLocked(false, peerIdValue: peerIdValue, accountId: accountId)
                     }
-                    presenter.present(prompt, animated: true)
+                    effectivePresenter.present(prompt, animated: true)
                 } else {
                     _ = lockManager.setLocked(true, peerIdValue: peerIdValue, accountId: accountId)
                 }

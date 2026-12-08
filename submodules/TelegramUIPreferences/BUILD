@@ -15,6 +15,7 @@ swift_library(
     ],
     deps = [
         "//submodules/TelegramCore:TelegramCore",
+        "//Swiftgram/SGHiddenChats:SGHiddenChats", # MARK: Swiftgram — hidden chats badge (07-F8)
         "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
     ],
     visibility = [

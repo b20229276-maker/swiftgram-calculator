@@ -1,5 +1,7 @@
 // MARK: Swiftgram
 import SGStrings
+import SGCalculatorGate
+import SGHiddenChats // MARK: Swiftgram — hidden chats central gate (audit deep-06 D1)
 //
 
 import Foundation
@@ -205,6 +207,12 @@ final class AuthorizedApplicationContext {
         
         if KeyShortcutsController.isAvailable {
             let keyShortcutsController = KeyShortcutsController { [weak self] f in
+                // Calculator disguise: no hardware-keyboard shortcuts may
+                // reach Telegram while the gate is locked (enumerator
+                // returning nothing makes keyCommands empty).
+                guard !CalculatorGate.isGateLocked else {
+                    return
+                }
                 if let strongSelf = self, let appLockContext = strongSelf.context.sharedContext.appLockContext as? AppLockContextImpl {
                     let _ = (appLockContext.isCurrentlyLocked
                     |> take(1)
@@ -334,6 +342,19 @@ final class AuthorizedApplicationContext {
             }
 
             if let strongSelf = self, let (messages, _, notify, threadData) = messageList.last, let firstMessage = messages.first {
+                // MARK: Swiftgram — hidden chats (audit deep-06 D1):
+                // no in-app banner, sound or vibration for a hidden
+                // chat, even while the hidden session is unlocked —
+                // the banner names the peer and previews the message
+                // to whoever is looking at the screen, and its
+                // tap/expand paths build chat controllers directly.
+                // Thread id checked too (Saved-Messages topic /
+                // monoforum sub-peer packed id).
+                let sgAccountId = strongSelf.context.account.id.int64
+                if HiddenChatStore.isHiddenForFiltering(peerIdValue: firstMessage.id.peerId.toInt64(), accountId: sgAccountId)
+                    || (firstMessage.threadId.map { HiddenChatStore.isHiddenForFiltering(peerIdValue: $0, accountId: sgAccountId) } ?? false) {
+                    return
+                }
                 if UIApplication.shared.applicationState == .active {
                     let chatLocation: NavigateToChatControllerParams.Location
                     if let _ = threadData, let threadId = firstMessage.threadId {
@@ -611,9 +632,30 @@ final class AuthorizedApplicationContext {
         
         if #available(iOS 10.0, *) {
             let permissionsPosition = ValuePromise(0, ignoreRepeated: true)
-            self.permissionsDisposable.set((combineLatest(queue: .mainQueue(), requiredPermissions(context: context), permissionUISplitTest(postbox: context.account.postbox), permissionsPosition.get(), context.sharedContext.accountManager.noticeEntry(key: ApplicationSpecificNotice.permissionWarningKey(permission: .contacts)!), context.sharedContext.accountManager.noticeEntry(key: ApplicationSpecificNotice.permissionWarningKey(permission: .notifications)!), context.sharedContext.accountManager.noticeEntry(key: ApplicationSpecificNotice.permissionWarningKey(permission: .cellularData)!))
-            |> deliverOnMainQueue).start(next: { [weak self] required, splitTest, position, contactsPermissionWarningNotice, notificationsPermissionWarningNotice, cellularDataPermissionWarningNotice in
+            // Calculator disguise: the permissions pipeline must not fire
+            // (system prompt / modal) over the calculator. The sink below
+            // returns early while gated without advancing position; this
+            // counter re-runs the pipeline once the secret code is entered.
+            let gateUnlockCounter = Promise<Int>()
+            gateUnlockCounter.set(.single(0) |> then(Signal<Int, NoError> { subscriber in
+                var count = 0
+                let observer = NotificationCenter.default.addObserver(forName: CalculatorGate.didUnlockNotification, object: nil, queue: .main, using: { _ in
+                    count += 1
+                    subscriber.putNext(count)
+                })
+                return ActionDisposable {
+                    NotificationCenter.default.removeObserver(observer)
+                }
+            }))
+            self.permissionsDisposable.set((combineLatest(queue: .mainQueue(), requiredPermissions(context: context), permissionUISplitTest(postbox: context.account.postbox), permissionsPosition.get(), gateUnlockCounter.get(), context.sharedContext.accountManager.noticeEntry(key: ApplicationSpecificNotice.permissionWarningKey(permission: .contacts)!), context.sharedContext.accountManager.noticeEntry(key: ApplicationSpecificNotice.permissionWarningKey(permission: .notifications)!), context.sharedContext.accountManager.noticeEntry(key: ApplicationSpecificNotice.permissionWarningKey(permission: .cellularData)!))
+            |> deliverOnMainQueue).start(next: { [weak self] required, splitTest, position, _, contactsPermissionWarningNotice, notificationsPermissionWarningNotice, cellularDataPermissionWarningNotice in
                 guard let strongSelf = self else {
+                    return
+                }
+                // Calculator disguise: defer every permission prompt/modal
+                // until the gate is unlocked; didUnlockNotification bumps
+                // gateUnlockCounter and this sink re-runs then.
+                guard !CalculatorGate.isGateLocked else {
                     return
                 }
                 
@@ -632,9 +674,9 @@ final class AuthorizedApplicationContext {
                 if !order.contains(.cellularData) {
                     order.append(.cellularData)
                 }
-                if !order.contains(.siri) {
-                    order.append(.siri)
-                }
+                // Calculator disguise: Siri is removed (no Intents
+                // extension / usage string ships), so .siri is never
+                // queued for authorization.
                 var requestedPermissions: [(PermissionState, Bool)] = []
                 var i: Int = 0
                 for subject in order {
@@ -663,9 +705,7 @@ final class AuthorizedApplicationContext {
                                 requestedPermissions.append((required.2, true))
                             }
                         case .siri:
-                            if case .requestable = required.3.status {
-                                requestedPermissions.append((required.3, false))
-                            }
+                            break
                     }
                     i += 1
                 }
@@ -742,11 +782,8 @@ final class AuthorizedApplicationContext {
                                         ApplicationSpecificNotice.setPermissionWarning(accountManager: context.sharedContext.accountManager, permission: .cellularData, value: 0)
                                     })
                                 case .siri:
-                                    DeviceAccess.authorizeAccess(to: .siri, requestSiriAuthorization: { completion in
-                                        return context.sharedContext.applicationBindings.requestSiriAuthorization(completion)
-                                    }, { result in
-                                        permissionsPosition.set(position + 1)
-                                    })
+                                    // Siri removed; never request it.
+                                    permissionsPosition.set(position + 1)
                             }
                         }
                     }
@@ -907,11 +944,47 @@ final class AuthorizedApplicationContext {
             guard let strongSelf = self else {
                 return
             }
-            let _ = strongSelf.context.sharedContext.callManager?.requestCall(context: strongSelf.context, peerId: peerId, isVideo: isVideo, endCurrentIfAny: false)
+            // MARK: Swiftgram — hidden chats (audit deep-06 D4):
+            // Siri/CallKit-intent outgoing call entry. A hidden or
+            // lock-flagged peer prompts first; cancel places no call.
+            HiddenChatOpenGate.gateOpen(
+                peerIdValue: peerId.toInt64(),
+                accountId: strongSelf.context.account.id.int64,
+                accountPeerIdValue: strongSelf.context.account.peerId.toInt64(),
+                presenter: strongSelf.rootController.viewControllers.last
+            ) { [weak strongSelf] in
+                guard let strongSelf else {
+                    return
+                }
+                let _ = strongSelf.context.sharedContext.callManager?.requestCall(context: strongSelf.context, peerId: peerId, isVideo: isVideo, endCurrentIfAny: false)
+            }
         }))
     }
     
     func openChatWithPeerId(peerId: EnginePeer.Id, threadId: Int64?, messageId: EngineMessage.Id? = nil, activateInput: Bool = false, storyId: EngineStoryId?, openAppIfAny: Bool = false, alwaysKeepMessageId: Bool = false) {
+        // MARK: Swiftgram — hidden chats (audit deep-06 D1):
+        // notification / widget / route entry point. The chat branch
+        // funnels into the gated navigateToChatController, but the
+        // story branch and the bot web-app branch do not, so gate
+        // the whole entry here (peer + thread sub-peer + story peer).
+        var gatedPeerIdValues = [peerId.toInt64()]
+        if let threadId {
+            gatedPeerIdValues.append(threadId)
+        }
+        if let storyId {
+            gatedPeerIdValues.append(storyId.peerId.toInt64())
+        }
+        HiddenChatOpenGate.gateOpen(
+            peerIdValues: gatedPeerIdValues,
+            accountId: self.context.account.id.int64,
+            accountPeerIdValue: self.context.account.peerId.toInt64(),
+            presenter: self.rootController.viewControllers.last
+        ) { [weak self] in
+            self?.openChatWithPeerIdUngated(peerId: peerId, threadId: threadId, messageId: messageId, activateInput: activateInput, storyId: storyId, openAppIfAny: openAppIfAny, alwaysKeepMessageId: alwaysKeepMessageId)
+        }
+    }
+
+    private func openChatWithPeerIdUngated(peerId: EnginePeer.Id, threadId: Int64?, messageId: EngineMessage.Id? = nil, activateInput: Bool = false, storyId: EngineStoryId?, openAppIfAny: Bool = false, alwaysKeepMessageId: Bool = false) {
         if let storyId {
             var controllers = self.rootController.viewControllers
             controllers = controllers.filter { c in

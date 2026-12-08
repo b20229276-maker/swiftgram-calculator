@@ -176,7 +176,7 @@ struct SessionBackupManagerView: View {
                 }
                 
                 if existingRecord != nil {
-                    SGLogger.shared.log("SessionBackup", "Record \(backup.userId) already exists, skipping")
+                    SGLogger.shared.log("SessionBackup", "Record already exists, skipping")
                     importNextBackup(index: index + 1)
                     return
                 }
@@ -199,8 +199,8 @@ struct SessionBackupManagerView: View {
                         return 0
                     }).max() ?? 0) + 1
                     importAttributes.append(.sortOrder(AccountSortOrderAttribute(order: nextSortOrder)))
-                    let accountRecordId = transaction.createRecord(importAttributes)
-                    SGLogger.shared.log("SessionBackup", "Imported record \(accountRecordId) for \(backup.userId)")
+                    let _ = transaction.createRecord(importAttributes)
+                    SGLogger.shared.log("SessionBackup", "Imported a backed-up session record")
                     restoredSessions += 1
                 }
                 |> deliverOnMainQueue
@@ -394,6 +394,11 @@ struct SessionBackupManagerView: View {
             loggedInAccountsDisposable = accountsSignal.start(next: { view in
                 var result: [Int64] = []
                 for record in view.records {
+                    // Audit 09 B4: hidden accounts are excluded from
+                    // every session-backup surface, including this scan.
+                    if SGHiddenAccounts.shared.isAccountHidden(record.id.int64) {
+                        continue
+                    }
                     var isLoggedOut: Bool = false
                     var userId: Int64 = 0
                     for attribute in record.attributes {
@@ -409,9 +414,9 @@ struct SessionBackupManagerView: View {
                     }
                 }
   
-                SGLogger.shared.log("SessionBackup", "Logged in accounts: \(result)")
+                SGLogger.shared.log("SessionBackup", "Logged in accounts: \(result.count)")
                 if loggedInPeerIDs != result {
-                    SGLogger.shared.log("SessionBackup", "Updating logged in accounts: \(result)")
+                    SGLogger.shared.log("SessionBackup", "Updating logged in accounts: \(result.count)")
                     loggedInPeerIDs = result
                 }
             })
@@ -432,6 +437,13 @@ func getBackedSessions() -> [SessionBackup] {
         for sessionBackupData in backupSessionsData {
             do {
                 let backup = try JSONDecoder().decode(SessionBackup.self, from: sessionBackupData)
+                // Audit 09 B4: a backup made before the account was
+                // hidden must not render (name/user id) or restore as
+                // a visible account. The stored record id matches the
+                // hidden set while the account exists / is stale-hidden.
+                if SGHiddenAccounts.shared.isAccountHidden(backup.accountRecord.id.int64) {
+                    continue
+                }
                 sessions.append(backup)
             } catch let e {
                 SGLogger.shared.log("SessionBackup", "IMPORT ERROR: \(e)")
@@ -447,6 +459,13 @@ func getBackedSessions() -> [SessionBackup] {
 func backupSessionsFromView(_ view: AccountRecordsView<TelegramAccountManagerTypes>, accountsWithInfo: [AccountWithInfo] = []) {
     var recordsToBackup: [Int64: AccountRecord<TelegramAccountManagerTypes.Attribute>] = [:]
     for record in view.records {
+        // Audit 09 B4: never back up a hidden account's session. The
+        // accountsWithInfo list is already filtered, but this records
+        // view was not — hidden sessions were saved with name=nil and
+        // then listed by raw user id.
+        if SGHiddenAccounts.shared.isAccountHidden(record.id.int64) {
+            continue
+        }
         var sortOrder: Int32 = 0
         var isLoggedOut: Bool = false
         var isTestingEnvironment: Bool = false

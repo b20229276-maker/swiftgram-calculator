@@ -1,4 +1,5 @@
 import Foundation
+import SGHiddenChats // MARK: Swiftgram — hidden chats (D7)
 import UIKit
 import Display
 import SwiftSignalKit
@@ -533,7 +534,8 @@ private func stringForAutoDownloadSetting(strings: PresentationStrings, decimalS
     }
 }
 
-private func autosaveLabelAndValue(presentationData: PresentationData, settings: MediaAutoSaveSettings, peerType: AutomaticSaveIncomingPeerType, exceptionPeers: [EnginePeer.Id: EnginePeer?]) -> (label: String, value: String) {
+private func autosaveLabelAndValue(presentationData: PresentationData, settings: MediaAutoSaveSettings, peerType: AutomaticSaveIncomingPeerType, exceptionPeers: [EnginePeer.Id: EnginePeer?], accountId: Int64) -> (label: String, value: String) {
+    let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: accountId)
     var exceptionCount = 0
     let configuration: MediaAutoSaveConfiguration
     switch peerType {
@@ -546,6 +548,9 @@ private func autosaveLabelAndValue(presentationData: PresentationData, settings:
     }
     
     for exception in settings.exceptions {
+        if hiddenPeerIds.contains(exception.id.toInt64()) {
+            continue
+        }
         if let maybePeer = exceptionPeers[exception.id], let peer = maybePeer {
             let peerTypeValue: AutomaticSaveIncomingPeerType
             switch peer {
@@ -618,9 +623,9 @@ private func dataAndStorageControllerEntries(context: AccountContext, state: Dat
     
     entries.append(.autoSaveHeader(presentationData.strings.Settings_SaveToCameraRollSection))
     
-    let privateLabelAndValue = autosaveLabelAndValue(presentationData: presentationData, settings: mediaAutoSaveSettings, peerType: .privateChats, exceptionPeers: autosaveExceptionPeers)
-    let groupsLabelAndValue = autosaveLabelAndValue(presentationData: presentationData, settings: mediaAutoSaveSettings, peerType: .groups, exceptionPeers: autosaveExceptionPeers)
-    let channelsLabelAndValue = autosaveLabelAndValue(presentationData: presentationData, settings: mediaAutoSaveSettings, peerType: .channels, exceptionPeers: autosaveExceptionPeers)
+    let privateLabelAndValue = autosaveLabelAndValue(presentationData: presentationData, settings: mediaAutoSaveSettings, peerType: .privateChats, exceptionPeers: autosaveExceptionPeers, accountId: context.account.id.int64)
+    let groupsLabelAndValue = autosaveLabelAndValue(presentationData: presentationData, settings: mediaAutoSaveSettings, peerType: .groups, exceptionPeers: autosaveExceptionPeers, accountId: context.account.id.int64)
+    let channelsLabelAndValue = autosaveLabelAndValue(presentationData: presentationData, settings: mediaAutoSaveSettings, peerType: .channels, exceptionPeers: autosaveExceptionPeers, accountId: context.account.id.int64)
     
     entries.append(.autoSaveItem(index: 0, type: .privateChats, title: presentationData.strings.Notifications_PrivateChats, label: privateLabelAndValue.label, value: privateLabelAndValue.value))
     entries.append(.autoSaveItem(index: 1, type: .groups, title: presentationData.strings.Notifications_GroupChats, label: groupsLabelAndValue.label, value: groupsLabelAndValue.value))
@@ -633,9 +638,8 @@ private func dataAndStorageControllerEntries(context: AccountContext, state: Dat
     entries.append(.useLessVoiceDataInfo(presentationData.theme, presentationData.strings.CallSettings_UseLessDataLongDescription))
     
     entries.append(.otherHeader(presentationData.theme, presentationData.strings.ChatSettings_Other))
-    if #available(iOSApplicationExtension 13.2, iOS 13.2, *) {
-        entries.append(.shareSheet(presentationData.theme, presentationData.strings.ChatSettings_IntentsSettings))
-    }
+    // Calculator disguise: Intents (Siri/share-sheet suggestions) entry
+    // removed — the Intents extension does not ship.
     entries.append(.saveEditedPhotos(presentationData.theme, presentationData.strings.Settings_SaveEditedPhotos, data.generatedMediaStoreSettings.storeEditedPhotos))
     entries.append(.pauseMusicOnRecording(presentationData.theme, presentationData.strings.Settings_PauseMusicOnRecording, data.mediaInputSettings.pauseMusicOnRecording))
     entries.append(.raiseToListen(presentationData.theme, presentationData.strings.Settings_RaiseToListen, data.mediaInputSettings.enableRaiseToSpeak))
@@ -938,9 +942,10 @@ public func dataAndStorageController(context: AccountContext, focusOnItemTag: Da
         contentSettingsConfiguration.get(),
         preferences,
         usageSignal,
-        autosaveExceptionPeers
+        autosaveExceptionPeers,
+        sgHiddenChatsDidChangeSignal()
     )
-    |> map { presentationData, state, dataAndStorageData, sharedData, contentSettingsConfiguration, mediaAutoSaveSettings, usageSignal, autosaveExceptionPeers -> (ItemListControllerState, (ItemListNodeState, Any)) in
+    |> map { presentationData, state, dataAndStorageData, sharedData, contentSettingsConfiguration, mediaAutoSaveSettings, usageSignal, autosaveExceptionPeers, _ -> (ItemListControllerState, (ItemListNodeState, Any)) in
         let mediaSettings = sharedData.entries[ApplicationSpecificSharedDataKeys.mediaDisplaySettings]?.get(MediaDisplaySettings.self) ?? MediaDisplaySettings.defaultSettings
         
         let previousSensitiveContent = sensitiveContent.swap(contentSettingsConfiguration?.sensitiveContentEnabled)

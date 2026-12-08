@@ -57,9 +57,10 @@ public protocol SGDownloadStore: AnyObject {
 }
 
 /// In-memory controller over a `SGDownloadStore`. Owns the sort order and
-/// filter (persisted in `UserDefaults` under `sg.downloadManager.*` so the
-/// choice survives relaunch without touching `SGSimpleSettings` — Worker 3
-/// may adopt these keys later), refreshes snapshots from the store, and
+/// filter (persisted under the unified `SGSimpleSettings`
+/// `downloadSortOrder`/`downloadListFilter` keys — single source of truth,
+/// audit D10-02; read/written as raw key strings so this module stays
+/// dependency-free), refreshes snapshots from the store, and
 /// exposes the queue the UI renders. It holds no download records of its
 /// own beyond the latest snapshot: every refresh re-reads the stock store.
 ///
@@ -67,8 +68,8 @@ public protocol SGDownloadStore: AnyObject {
 /// `entriesSummary` / `recentDownloadItems` signals deliver there).
 public final class SGDownloadQueueController {
     private enum Key: String {
-        case sortOrder = "sg.downloadManager.sortOrder"
-        case filter = "sg.downloadManager.filter"
+        case sortOrder = "downloadSortOrder"
+        case filter = "downloadListFilter"
     }
 
     private let store: SGDownloadStore

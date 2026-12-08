@@ -7,6 +7,7 @@ import TelegramPresentationData
 import ItemListUI
 import PresentationDataUtils
 import AccountContext
+import SGHiddenAccounts // MARK: Swiftgram — hidden accounts (audit 09 B6)
 
 private final class DebugAccountsControllerArguments {
     let context: AccountContext
@@ -92,6 +93,14 @@ private func debugAccountsControllerEntries(view: AccountRecordsView<TelegramAcc
     for entry in view.records.sorted(by: {
         $0.id < $1.id
     }) {
+        // MARK: Swiftgram — hidden accounts (audit 09 B6): this debug
+        // screen is reachable in release builds (internal URL / debug
+        // route); hidden accounts must not be listed or switchable
+        // here. The current account is always shown (it cannot be
+        // hidden through the UI).
+        if entry.id != view.currentRecord?.id && SGHiddenAccounts.shared.isAccountHidden(entry.id.int64) {
+            continue
+        }
         entries.append(.record(presentationData.theme, entry, entry.id == view.currentRecord?.id))
     }
     
@@ -106,6 +115,12 @@ public func debugAccountsController(context: AccountContext, accountManager: Acc
     let arguments = DebugAccountsControllerArguments(context: context, presentController: { controller, arguments in
         presentControllerImpl?(controller, arguments)
     }, switchAccount: { id in
+        // MARK: Swiftgram — hidden accounts (audit 09 B6): refuse the
+        // direct setCurrentId bypass for hidden accounts, matching
+        // SharedAccountContext.switchToAccount's guard.
+        if SGHiddenAccounts.shared.isAccountHidden(id.int64) {
+            return
+        }
         let _ = accountManager.transaction({ transaction -> Void in
             transaction.setCurrentId(id)
         }).start()

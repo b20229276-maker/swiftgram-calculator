@@ -27,7 +27,12 @@ func _internal_markMessageContentAsConsumedInteractively(postbox: Postbox, messa
                                     case let .sequenceBasedLayer(sequenceState):
                                         layer = sequenceState.layerNegotiationState.activeLayer.secretChatLayer
                                 }
-                                if let layer = layer {
+                                // Ghost Mode G2 (audit 03 #15): secret-chat
+                                // content read must not tell the other party
+                                // while ghost is on. Local consumed marking
+                                // above stays; only the outgoing operation
+                                // is skipped (mirrors the cloud branch).
+                                if let layer = layer, GhostReadGate.shouldSendMessageContentsRead() {
                                     var globallyUniqueIds: [Int64] = []
                                     if let globallyUniqueId = message.globallyUniqueId {
                                         globallyUniqueIds.append(globallyUniqueId)
@@ -85,7 +90,10 @@ func _internal_markMessageContentAsConsumedInteractively(postbox: Postbox, messa
                                 }
                             }
                             
-                            if let state = state, let layer = layer, let globallyUniqueId = message.globallyUniqueId {
+                            // Ghost Mode G2 (audit 03 #15): local countdown
+                            // above still starts; the readMessagesContent
+                            // operation is not queued while ghost is on.
+                            if let state = state, let layer = layer, let globallyUniqueId = message.globallyUniqueId, GhostReadGate.shouldSendMessageContentsRead() {
                                 let updatedState = addSecretChatOutgoingOperation(transaction: transaction, peerId: messageId.peerId, operation: .readMessagesContent(layer: layer, actionGloballyUniqueId: Int64.random(in: Int64.min ... Int64.max), globallyUniqueIds: [globallyUniqueId]), state: state)
                                 if updatedState != state {
                                     transaction.setPeerChatState(messageId.peerId, state: updatedState)
@@ -116,7 +124,10 @@ func _internal_markMessageContentAsConsumedInteractively(postbox: Postbox, messa
                                 }
                             }
                             
-                            if let state = state, let layer = layer, let globallyUniqueId = message.globallyUniqueId {
+                            // Ghost Mode G2 (audit 03 #15): local countdown
+                            // above still starts; the readMessagesContent
+                            // operation is not queued while ghost is on.
+                            if let state = state, let layer = layer, let globallyUniqueId = message.globallyUniqueId, GhostReadGate.shouldSendMessageContentsRead() {
                                 let updatedState = addSecretChatOutgoingOperation(transaction: transaction, peerId: messageId.peerId, operation: .readMessagesContent(layer: layer, actionGloballyUniqueId: Int64.random(in: Int64.min ... Int64.max), globallyUniqueIds: [globallyUniqueId]), state: state)
                                 if updatedState != state {
                                     transaction.setPeerChatState(messageId.peerId, state: updatedState)

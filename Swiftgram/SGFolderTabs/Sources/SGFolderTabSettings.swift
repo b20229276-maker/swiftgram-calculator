@@ -6,13 +6,13 @@ import Foundation
 /// 'Hide Tabs on Scroll', 'Infinite Swipe Among Tabs',
 /// 'Merge groups and supergroups tabs', 'Tabs height').
 ///
-/// Storage: plain `UserDefaults` keys under `sg.folderTabs.*`, owned by this
-/// module. This struct is the *model* of the settings only. The actual
-/// `SGSimpleSettings` properties (Worker 3's file) are proposed separately in
-/// `analysis/patches/w14-settings-proposal-for-w3.patch.txt` — this module
-/// deliberately does NOT touch `SGSimpleSettings`, so the two can be wired
-/// together later by mapping these keys onto `SGSimpleSettings` properties
-/// (or by letting the settings UI read/write this store directly).
+/// Storage: the `SGSimpleSettings` `folderTabs*` keys in
+/// `UserDefaults.standard` — the single source of truth (audit D10-02).
+/// This store reads/writes those exact key strings directly (no import,
+/// so the module stays dependency-free); the settings UI writes the same
+/// keys through `SGSimpleSettings`, and backup snapshots them. The old
+/// module-local `sg.folderTabs.*` keys are migrated and deleted by
+/// `SGSimpleSettings.migrateLegacyDualStores()`.
 ///
 /// Defaults mirror Android where Android has a default, and stock iOS
 /// behaviour otherwise: tabs on TOP (stock position), text tabs, swipe to
@@ -106,28 +106,30 @@ public struct SGFolderTabSettings: Codable, Equatable {
 
 /// UserDefaults-backed store for `SGFolderTabSettings`.
 ///
-/// Key namespace `sg.folderTabs.*`. Kept separate from `SGSimpleSettings`
-/// on purpose: this module must not depend on Worker 3's file, and the keys
-/// can be adopted verbatim there later. Values are cached in memory after
-/// the first read; `resetToDefaults()` clears the stored keys.
+/// Reads/writes the unified `SGSimpleSettings` `folderTabs*` keys (see
+/// the header note). Values are read fresh on every access — no cache —
+/// so a settings-row change takes effect on the next chat-list rebuild
+/// without a relaunch (the old cache had no invalidation, audit D10-02).
+/// Missing keys fall back to the registered `SGSimpleSettings` defaults
+/// (changeOnSwipe/tabHeight need explicit fallbacks: their defaults are
+/// not the `bool(forKey:)`/`double(forKey:)` zero values).
 public final class SGFolderTabSettingsStore {
     public static let shared = SGFolderTabSettingsStore()
 
     private enum Key: String {
-        case showOnBottom = "sg.folderTabs.showOnBottom"
-        case style = "sg.folderTabs.style"
-        case sortOrder = "sg.folderTabs.sortOrder"
-        case customOrder = "sg.folderTabs.customOrder"
-        case hideTabs = "sg.folderTabs.hideTabs"
-        case hideOnScroll = "sg.folderTabs.hideOnScroll"
-        case changeOnSwipe = "sg.folderTabs.changeOnSwipe"
-        case infiniteSwipe = "sg.folderTabs.infiniteSwipe"
-        case mergeGroupsAndSupergroups = "sg.folderTabs.mergeGroupsAndSupergroups"
-        case tabHeight = "sg.folderTabs.tabHeight"
+        case showOnBottom = "folderTabsShowOnBottom"
+        case style = "folderTabsStyle"
+        case sortOrder = "folderTabsSortOrder"
+        case customOrder = "folderTabsCustomOrder"
+        case hideTabs = "folderTabsHideTabs"
+        case hideOnScroll = "folderTabsHideOnScroll"
+        case changeOnSwipe = "folderTabsChangeOnSwipe"
+        case infiniteSwipe = "folderTabsInfiniteSwipe"
+        case mergeGroupsAndSupergroups = "folderTabsMergeGroupsAndSupergroups"
+        case tabHeight = "folderTabsHeight"
     }
 
     private let userDefaults: UserDefaults
-    private var cached: SGFolderTabSettings?
 
     public init(userDefaults: UserDefaults = .standard) {
         self.userDefaults = userDefaults
@@ -135,14 +137,13 @@ public final class SGFolderTabSettingsStore {
 
     public var settings: SGFolderTabSettings {
         get {
-            if let cached = self.cached {
-                return cached
-            }
-            let value = SGFolderTabSettings(
+            return SGFolderTabSettings(
                 showOnBottom: self.userDefaults.bool(forKey: Key.showOnBottom.rawValue),
                 style: SGFolderTabSettings.TabStyle(rawValue: self.userDefaults.string(forKey: Key.style.rawValue) ?? "") ?? .text,
                 sortOrder: SGFolderTabSettings.SortOrder(rawValue: self.userDefaults.string(forKey: Key.sortOrder.rawValue) ?? "") ?? .folderOrder,
-                customOrder: (self.userDefaults.array(forKey: Key.customOrder.rawValue) as? [NSNumber])?.map { $0.int32Value } ?? [],
+                // Unified key is [String] (SGSimpleSettings/backup);
+                // non-numeric tokens are ignored.
+                customOrder: (self.userDefaults.array(forKey: Key.customOrder.rawValue) as? [String])?.compactMap { Int32($0) } ?? [],
                 hideTabs: self.userDefaults.bool(forKey: Key.hideTabs.rawValue),
                 hideOnScroll: self.userDefaults.bool(forKey: Key.hideOnScroll.rawValue),
                 // changeOnSwipe defaults to true, so a missing key must read
@@ -152,15 +153,12 @@ public final class SGFolderTabSettingsStore {
                 mergeGroupsAndSupergroups: self.userDefaults.bool(forKey: Key.mergeGroupsAndSupergroups.rawValue),
                 tabHeight: self.userDefaults.object(forKey: Key.tabHeight.rawValue) == nil ? 44 : self.userDefaults.double(forKey: Key.tabHeight.rawValue)
             )
-            self.cached = value
-            return value
         }
         set {
-            self.cached = newValue
             self.userDefaults.set(newValue.showOnBottom, forKey: Key.showOnBottom.rawValue)
             self.userDefaults.set(newValue.style.rawValue, forKey: Key.style.rawValue)
             self.userDefaults.set(newValue.sortOrder.rawValue, forKey: Key.sortOrder.rawValue)
-            self.userDefaults.set(newValue.customOrder.map { NSNumber(value: $0) }, forKey: Key.customOrder.rawValue)
+            self.userDefaults.set(newValue.customOrder.map { String($0) }, forKey: Key.customOrder.rawValue)
             self.userDefaults.set(newValue.hideTabs, forKey: Key.hideTabs.rawValue)
             self.userDefaults.set(newValue.hideOnScroll, forKey: Key.hideOnScroll.rawValue)
             self.userDefaults.set(newValue.changeOnSwipe, forKey: Key.changeOnSwipe.rawValue)
@@ -171,7 +169,6 @@ public final class SGFolderTabSettingsStore {
     }
 
     public func resetToDefaults() {
-        self.cached = nil
         for key in [Key.showOnBottom, .style, .sortOrder, .customOrder, .hideTabs, .hideOnScroll, .changeOnSwipe, .infiniteSwipe, .mergeGroupsAndSupergroups, .tabHeight] {
             self.userDefaults.removeObject(forKey: key.rawValue)
         }

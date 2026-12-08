@@ -190,9 +190,21 @@ public func addRecentDownloadItem(postbox: Postbox, item: RecentDownloadItem) ->
     |> ignoreValues
 }
 
-public func clearRecentDownloadList(postbox: Postbox) -> Signal<Never, NoError> {
+public func clearRecentDownloadList(postbox: Postbox, excludingPeerIds: Set<Int64> = []) -> Signal<Never, NoError> {
     return postbox.transaction { transaction -> Void in
-        transaction.replaceOrderedItemListItems(collectionId: Namespaces.OrderedItemList.RecentDownloads, items: [])
+        if excludingPeerIds.isEmpty {
+            transaction.replaceOrderedItemListItems(collectionId: Namespaces.OrderedItemList.RecentDownloads, items: [])
+        } else {
+            // D3: clearing the visible downloads list must not clear
+            // hidden chats' download entries.
+            let items = transaction.getOrderedListItems(collectionId: Namespaces.OrderedItemList.RecentDownloads)
+            transaction.replaceOrderedItemListItems(collectionId: Namespaces.OrderedItemList.RecentDownloads, items: items.filter { entry in
+                guard let item = entry.contents.get(RecentDownloadItem.self) else {
+                    return false
+                }
+                return excludingPeerIds.contains(item.messageId.peerId.toInt64())
+            })
+        }
     }
     |> ignoreValues
 }
@@ -232,12 +244,14 @@ public func markRecentDownloadItemsAsSeen(postbox: Postbox, items: [(messageId: 
     |> ignoreValues
 }
 
-public func markAllRecentDownloadItemsAsSeen(postbox: Postbox) -> Signal<Never, NoError> {
+public func markAllRecentDownloadItemsAsSeen(postbox: Postbox, excludingPeerIds: Set<Int64> = []) -> Signal<Never, NoError> {
     return postbox.transaction { transaction -> Void in
         let items = transaction.getOrderedListItems(collectionId: Namespaces.OrderedItemList.RecentDownloads)
         var hasUnseen = false
         for item in items {
-            if let item = item.contents.get(RecentDownloadItem.self), !item.isSeen {
+            // D3: hidden chats' downloads are never marked seen from the
+            // visible downloads UI / search-bar indicator.
+            if let item = item.contents.get(RecentDownloadItem.self), !item.isSeen, !excludingPeerIds.contains(item.messageId.peerId.toInt64()) {
                 hasUnseen = true
                 break
             }
@@ -245,9 +259,12 @@ public func markAllRecentDownloadItemsAsSeen(postbox: Postbox) -> Signal<Never, 
         if !hasUnseen {
             return
         }
-        transaction.replaceOrderedItemListItems(collectionId: Namespaces.OrderedItemList.RecentDownloads, items: items.compactMap { item -> OrderedItemListEntry? in
-            guard let item = item.contents.get(RecentDownloadItem.self) else {
+        transaction.replaceOrderedItemListItems(collectionId: Namespaces.OrderedItemList.RecentDownloads, items: items.compactMap { entry -> OrderedItemListEntry? in
+            guard let item = entry.contents.get(RecentDownloadItem.self) else {
                 return nil
+            }
+            if excludingPeerIds.contains(item.messageId.peerId.toInt64()) {
+                return entry
             }
             guard let entry = CodableEntry(item.withSeen()) else {
                 return nil

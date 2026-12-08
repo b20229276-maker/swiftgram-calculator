@@ -7,7 +7,8 @@ import SGSimpleSettings
 /// and does not rebuild it. The existing pieces, all verified in the repo:
 ///
 /// * Settings: `SGSimpleSettings.storyStealthMode` (default `false`) and
-///   `SGSimpleSettings.canUseStealthMode` (default `true`)
+///   `SGSimpleSettings.canUseStealthMode` (default `false`, audit 06-F4:
+///   aligned with the server scheme; a web-settings fetch grants it)
 ///   (`Swiftgram/SGSimpleSettings/Sources/SimpleSettings.swift:112-113`,
 ///   `275-276`, `413-417`), combined as `isStealthModeEnabled`
 ///   (`SimpleSettings.swift:677`). (R3: line corrected from 648-650.)
@@ -77,7 +78,7 @@ public enum SGStoryStealthGate {
     /// available (`canUseStealthMode`). This is exactly
     /// `SGSimpleSettings.shared.isStealthModeEnabled`.
     public static var isPermanentStealthActive: Bool {
-        return SGSimpleSettings.shared.isStealthModeEnabled
+        return SGSimpleSettings.liveStoryStealthMode && SGSimpleSettings.liveCanUseStealthMode
     }
 
     /// True when story views must not be reported to the server right now:
@@ -85,15 +86,18 @@ public enum SGStoryStealthGate {
     /// Views" 25-minute window is running. Read live on every call (the
     /// `@UserDefault` properties read `UserDefaults` on access, and the
     /// timer reads its stored end timestamp), so toggling a setting or
-    /// letting the timer expire takes effect without relaunch.
+    /// letting the timer expire takes effect without relaunch. Flag reads
+    /// are live/uncached (audit 17-B1): ghost master from the app-group
+    /// suite, story flags raw from `.standard`, so a settings-backup
+    /// restore is honoured immediately instead of after relaunch.
     public static var isStoryStealthActive: Bool {
         if let overrideForTests {
             return overrideForTests
         }
         return isStoryStealthActive(
-            ghostModeEnabled: SGSimpleSettings.shared.ghostModeEnabled,
-            storyStealthMode: SGSimpleSettings.shared.storyStealthMode,
-            canUseStealthMode: SGSimpleSettings.shared.canUseStealthMode,
+            ghostModeEnabled: SGSimpleSettings.liveGhostModeEnabled,
+            storyStealthMode: SGSimpleSettings.liveStoryStealthMode,
+            canUseStealthMode: SGSimpleSettings.liveCanUseStealthMode,
             hideNextViewsActive: SGStoryStealthTimer.isHideNextViewsActive()
         )
     }
@@ -122,10 +126,9 @@ public enum SGStoryStealthGate {
     /// enforcement is `isStoryStealthActive`, which also covers the
     /// Stories-section toggle on its own and the timer window.
     public static var isGhostPanelStoryStealthOn: Bool {
-        let settings = SGSimpleSettings.shared
-        return settings.ghostModeEnabled
-            && settings.storyStealthMode
-            && settings.canUseStealthMode
+        return SGSimpleSettings.liveGhostModeEnabled
+            && SGSimpleSettings.liveStoryStealthMode
+            && SGSimpleSettings.liveCanUseStealthMode
     }
 
     /// Intent-revealing alias for the enforcement call site

@@ -1518,7 +1518,12 @@ public class GalleryController: ViewController, StandalonePresentableController,
                 self.screenCaptureEventsDisposable = (screenCaptureEvents()
                 |> deliverOnMainQueue).start(next: { [weak self] _ in
                     if let strongSelf = self, strongSelf.traceVisibility() {
-                        let _ = strongSelf.context.engine.messages.addSecretChatMessageScreenshot(peerId: id.peerId).start()
+                        // D9-01: suppress the screenshot service message while
+                        // secretly-read is on (live read; GalleryUI links
+                        // SGSimpleSettings, not SGGhostRead).
+                        if !SGSimpleSettings.liveIsGhostSecretlyReadActive {
+                            let _ = strongSelf.context.engine.messages.addSecretChatMessageScreenshot(peerId: id.peerId).start()
+                        }
                     }
                 }).strict()
             }

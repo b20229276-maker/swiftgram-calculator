@@ -147,83 +147,10 @@ public struct SGUnreadOnlyFilter: Equatable {
 }
 
 // MARK: - Unread counts
-
-/// Unread dialog/message counts for the chat list, including the
-/// "Count Only Unmuted" variant (Android: ARSC "Count Unread
-/// Dialogs/Messages", "Count Only Unmuted").
-///
-/// Stock engine semantics, verified in
-/// `submodules/Postbox/Sources/ChatListIndexTable.swift:770-772`:
-/// - The **raw / absolute** counters count every unread dialog/message.
-/// - The **filtered** counters count only peers that are NOT removed
-///   from the total unread count (`resolvedIsRemovedFromTotalUnreadCount`
-///   — i.e. muted peers, and peers the user excluded). "Count Only
-///   Unmuted" is therefore exactly the **filtered** category.
-/// - `PeerSummaryCounterTags` are peer-*type* tags (contact / non-contact
-///   / group / bot / channel), not mute tags; they select *which kinds*
-///   of dialogs are counted, not whether muted ones are included.
-///
-/// The wiring patch fills this struct from
-/// `EngineTotalReadCounters.count(for:in:with:)`:
-/// dialogs = `.count(for: category, in: .chats, with: .all)`,
-/// messages = `.count(for: category, in: .messages, with: .all)`.
-public struct SGUnreadCounts: Equatable {
-    /// Unread dialogs, all peers (raw/absolute category).
-    public var unreadDialogs: Int32
-    /// Unread messages, all peers (raw/absolute category).
-    public var unreadMessages: Int32
-    /// Unread dialogs, only peers not removed from the total count
-    /// (filtered category = "count only unmuted").
-    public var unreadDialogsUnmutedOnly: Int32
-    /// Unread messages, only peers not removed from the total count
-    /// (filtered category = "count only unmuted").
-    public var unreadMessagesUnmutedOnly: Int32
-
-    public init(
-        unreadDialogs: Int32,
-        unreadMessages: Int32,
-        unreadDialogsUnmutedOnly: Int32,
-        unreadMessagesUnmutedOnly: Int32
-    ) {
-        self.unreadDialogs = unreadDialogs
-        self.unreadMessages = unreadMessages
-        self.unreadDialogsUnmutedOnly = unreadDialogsUnmutedOnly
-        self.unreadMessagesUnmutedOnly = unreadMessagesUnmutedOnly
-    }
-
-    public static let zero = SGUnreadCounts(
-        unreadDialogs: 0,
-        unreadMessages: 0,
-        unreadDialogsUnmutedOnly: 0,
-        unreadMessagesUnmutedOnly: 0
-    )
-
-    /// Builds the counts from the four engine counter reads. The
-    /// argument order mirrors `EngineTotalReadCounters.count(for:in:)`.
-    public static func fromEngineCounts(
-        rawDialogs: Int32,
-        rawMessages: Int32,
-        filteredDialogs: Int32,
-        filteredMessages: Int32
-    ) -> SGUnreadCounts {
-        return SGUnreadCounts(
-            unreadDialogs: rawDialogs,
-            unreadMessages: rawMessages,
-            unreadDialogsUnmutedOnly: filteredDialogs,
-            unreadMessagesUnmutedOnly: filteredMessages
-        )
-    }
-
-    /// Dialogs count, honouring the "Count Only Unmuted" option.
-    public func dialogs(countOnlyUnmuted: Bool) -> Int32 {
-        return countOnlyUnmuted ? unreadDialogsUnmutedOnly : unreadDialogs
-    }
-
-    /// Messages count, honouring the "Count Only Unmuted" option.
-    public func messages(countOnlyUnmuted: Bool) -> Int32 {
-        return countOnlyUnmuted ? unreadMessagesUnmutedOnly : unreadMessages
-    }
-}
+//
+// SGUnreadCounts / "Count Only Unmuted" deleted (audit D10-19): zero
+// callers, and stock filtered counters already implement
+// count-only-unmuted. Do not re-add a parallel counter type.
 
 // MARK: - Navigation actions (new in the dialog-row menu)
 
@@ -273,9 +200,10 @@ public enum SGChatListAction: Equatable {
             // Only in the story-header menu (StoryFeed_ContextOpenProfile).
             return .existsElsewhere(location: "Story header menu (ChatListController, StoryFeed_ContextOpenProfile)")
         case .openUserMedia:
-            // makePeerSharedMediaController exists (SharedAccountContext)
-            // but is not offered from the dialog-row menu.
-            return .existsElsewhere(location: "SharedAccountContext.makePeerSharedMediaController (no dialog-menu entry)")
+            // Audit D10-19: makePeerSharedMediaController currently
+            // returns nil (SharedAccountContext stub), so this does NOT
+            // exist elsewhere in any usable form.
+            return .newAction
         case .searchUserMessages:
             // ChatSearchDomain.member exists for in-chat search; no
             // dialog-row entry point.
@@ -288,7 +216,17 @@ public enum SGChatListAction: Equatable {
     }
 
     /// `true` when the wiring patch has to add a dialog-row menu entry.
+    /// Audit D10-19 exceptions: a dialog row has no message id, so
+    /// Go to Message can never be a dialog-menu entry; User Media's
+    /// factory returns nil, so its entry must not ship until the
+    /// factory works. Both are `false` despite `.newAction` status.
     public var needsDialogMenuEntry: Bool {
+        switch self {
+        case .goToMessage, .openUserMedia:
+            return false
+        default:
+            break
+        }
         switch stockStatus {
         case .existsInDialogMenu:
             return false

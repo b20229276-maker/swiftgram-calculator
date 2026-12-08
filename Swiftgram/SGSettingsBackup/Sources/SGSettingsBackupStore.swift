@@ -13,8 +13,9 @@ import UniformTypeIdentifiers
 /// - No server: nothing is uploaded, nothing is fetched, no account is
 ///   involved. The file the user ends up with is plain JSON they can read.
 /// - Import uses `UIDocumentPickerViewController(forOpeningContentTypes:
-///   [.json], asCopy: true)` with security-scoped URL access, exactly as
-///   `ICloudResources` does for its scoped reads.
+///   [.json], asCopy: false)` with security-scoped URL access: the picked
+///   file is size-checked in place before any read, so picking a multi-GB
+///   file cannot fill the container with a copy first (deep-04 M8).
 public final class SGSettingsBackupStore: NSObject {
 
     public static let shared = SGSettingsBackupStore()
@@ -26,6 +27,13 @@ public final class SGSettingsBackupStore: NSObject {
     /// Called on the main queue when an import finishes (or fails).
     /// Retained by the presenting controller for the picker's lifetime.
     public var onImportCompleted: ((Result<SGSettingsBackupApplyResult, SGSettingsBackupError>) -> Void)?
+
+    /// Audit 14 M5: when set, a decoded backup is NOT applied until
+    /// this handler confirms. The handler receives the document (for a
+    /// summary: export date, per-section counts) and must call the
+    /// completion with true to apply or false to cancel. When nil,
+    /// import applies immediately (previous behaviour).
+    public var confirmImport: ((SGSettingsBackupDocument, @escaping (Bool) -> Void) -> Void)?
 
     private override init() {
         super.init()
@@ -52,10 +60,15 @@ public final class SGSettingsBackupStore: NSObject {
     /// dismisses (see `presentExport`).
     public func exportFileURL() throws -> URL {
         let data = try exportData()
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent(SGSettingsBackupCodec.defaultFileName())
+        // Audit 14 L5: unpredictable directory (a killed share must not
+        // leave a plaintext backup at a guessable path) and complete
+        // file protection. The user-visible filename is unchanged.
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sg-settings-backup-\(UUID().uuidString)", isDirectory: true)
+        let url = directory.appendingPathComponent(SGSettingsBackupCodec.defaultFileName())
         do {
-            try data.write(to: url, options: .atomic)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try data.write(to: url, options: [.atomic, .completeFileProtection])
         } catch {
             throw SGSettingsBackupError.writeFailed(underlying: error)
         }
@@ -81,7 +94,7 @@ public final class SGSettingsBackupStore: NSObject {
             popover.sourceRect = (sourceView ?? viewController.view)?.bounds ?? .zero
         }
         activityController.completionWithItemsHandler = { _, completed, _, _ in
-            try? FileManager.default.removeItem(at: fileURL)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
             if completed {
                 UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastExportDateKey)
                 SGLogger.shared.log("SGSettingsBackup", "Backup shared.")
@@ -95,7 +108,9 @@ public final class SGSettingsBackupStore: NSObject {
 
     /// Presents the system file picker for a `.json` backup file.
     public func presentImport(from viewController: UIViewController) {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [UTType.json], asCopy: true)
+        // asCopy: false — no container copy before the size check in
+        // importFile(at:) (deep-04 M8); the URL is read security-scoped.
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [UTType.json], asCopy: false)
         picker.delegate = self
         picker.allowsMultipleSelection = false
         viewController.present(picker, animated: true)
@@ -111,10 +126,15 @@ public final class SGSettingsBackupStore: NSObject {
         // R4 fix: check the size BEFORE reading. `decode` enforces the
         // 5 MB cap, but `Data(contentsOf:)` would first load an arbitrarily
         // large picked file fully into memory; reject it up front.
-        if let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-           let fileSize = attributes[.size] as? NSNumber,
-           fileSize.intValue > SGSettingsBackupCodec.maxImportSize {
-            self.finishImport(with: .failure(.fileTooLarge(size: fileSize.intValue, limit: SGSettingsBackupCodec.maxImportSize)))
+        // Audit 14 L2: reject when the size cannot be determined
+        // instead of falling through to an unbounded read.
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let fileSize = attributes[.size] as? NSNumber else {
+            self.finishImport(with: .failure(.unreadableFile(underlying: NSError(domain: "SGSettingsBackup", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not determine the backup file size."]))))
+            return
+        }
+        if fileSize.int64Value > Int64(SGSettingsBackupCodec.maxImportSize) {
+            self.finishImport(with: .failure(.fileTooLarge(size: Int(clamping: fileSize.int64Value), limit: SGSettingsBackupCodec.maxImportSize)))
             return
         }
         let data: Data
@@ -134,9 +154,28 @@ public final class SGSettingsBackupStore: NSObject {
             self.finishImport(with: .failure(.invalidJSON(underlying: error)))
             return
         }
-        let result = SGSettingsBackupSnapshot.apply(decoded.document, warnings: decoded.warnings)
-        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastImportDateKey)
-        self.finishImport(with: .success(result))
+        let applyDecoded: () -> Void = { [weak self] in
+            guard let self else {
+                return
+            }
+            let result = SGSettingsBackupSnapshot.apply(decoded.document, warnings: decoded.warnings)
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastImportDateKey)
+            self.finishImport(with: .success(result))
+        }
+        if let confirmImport = self.confirmImport {
+            // Audit 14 M5: decode first, confirm, then apply.
+            DispatchQueue.main.async {
+                confirmImport(decoded.document) { confirmed in
+                    if confirmed {
+                        applyDecoded()
+                    } else {
+                        self.finishImport(with: .failure(.cancelled))
+                    }
+                }
+            }
+        } else {
+            applyDecoded()
+        }
     }
 
     private func finishImport(with result: Result<SGSettingsBackupApplyResult, SGSettingsBackupError>) {

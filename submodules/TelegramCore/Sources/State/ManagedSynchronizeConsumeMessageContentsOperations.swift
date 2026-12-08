@@ -3,7 +3,25 @@ import Postbox
 import SwiftSignalKit
 internal import TelegramApi
 import MtProtoKit
+import SGGhostRead
 
+
+// Ghost Mode G2 (audit 03 #11): send-side gate. Operations queued before
+// ghost was enabled (or persisted across relaunch) must not flush while
+// secretly-read is on. Deferral is a delayed re-check, NOT completion:
+// these managers delete the log entry / pending action when the signal
+// completes, so completing here would silently drop the receipt instead
+// of delivering it after ghost is turned off (same semantics as the
+// SynchronizePeerReadState 60 s retry). The entry stays in the log and
+// the helper keeps its disposable, so no duplicate operation starts.
+private func ghostReadDeferredSignal(_ work: @escaping () -> Signal<Void, NoError>) -> Signal<Void, NoError> {
+    if GhostReadGate.shouldSendMessageContentsRead() {
+        return work()
+    }
+    return Signal<Void, NoError>.complete()
+        |> delay(60.0, queue: Queue.concurrentDefaultQueue())
+        |> then(deferred { ghostReadDeferredSignal(work) })
+}
 
 private final class ManagedSynchronizeConsumeMessageContentsOperationHelper {
     var operationDisposables: [Int32: Disposable] = [:]
@@ -79,7 +97,7 @@ func managedSynchronizeConsumeMessageContentOperations(postbox: Postbox, network
             }
             
             for (entry, disposable) in beginOperations {
-                let signal = withTakenOperation(postbox: postbox, peerId: entry.peerId, tagLocalIndex: entry.tagLocalIndex, { transaction, entry -> Signal<Void, NoError> in
+                let signal = ghostReadDeferredSignal { withTakenOperation(postbox: postbox, peerId: entry.peerId, tagLocalIndex: entry.tagLocalIndex, { transaction, entry -> Signal<Void, NoError> in
                     if let entry = entry {
                         if let operation = entry.contents as? SynchronizeConsumeMessageContentsOperation {
                             return synchronizeConsumeMessageContents(transaction: transaction, network: network, stateManager: stateManager, peerId: entry.peerId, operation: operation)
@@ -91,7 +109,7 @@ func managedSynchronizeConsumeMessageContentOperations(postbox: Postbox, network
                 })
                     |> then(postbox.transaction { transaction -> Void in
                         let _ = transaction.operationLogRemoveEntry(peerId: entry.peerId, tag: OperationLogTags.SynchronizeConsumeMessageContents, tagLocalIndex: entry.tagLocalIndex)
-                    })
+                    }) }
                 
                 disposable.set(signal.start())
             }

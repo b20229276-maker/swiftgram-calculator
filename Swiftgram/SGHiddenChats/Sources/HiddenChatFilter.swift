@@ -49,12 +49,12 @@ public enum HiddenChatFilter {
     }
 
     public static func showHiddenChatsInShareList(accountId: Int64, userDefaults: UserDefaults? = nil) -> Bool {
-        let defaults = userDefaults ?? UserDefaults(suiteName: sgAppGroupIdentifier()) ?? .standard
+        let defaults = userDefaults ?? sgAppGroupUserDefaults()
         return defaults.bool(forKey: keyForShowHiddenChatsInShareList(accountId: accountId))
     }
 
     public static func setShowHiddenChatsInShareList(_ value: Bool, accountId: Int64, userDefaults: UserDefaults? = nil) {
-        let defaults = userDefaults ?? UserDefaults(suiteName: sgAppGroupIdentifier()) ?? .standard
+        let defaults = userDefaults ?? sgAppGroupUserDefaults()
         defaults.set(value, forKey: keyForShowHiddenChatsInShareList(accountId: accountId))
     }
 

@@ -54,6 +54,10 @@ public enum HiddenChatPasscodeError: Error, Equatable {
     case lockedOut(until: Date)
     /// A Keychain call failed.
     case keychainError(OSStatus)
+    /// Rewriting a hidden list under the new credential failed (or a
+    /// list was unreadable); the previous credential was restored and
+    /// nothing was orphaned (audit 08-F2/F5).
+    case storeRewriteFailed
 }
 
 /// Result of a single verification attempt.
@@ -112,6 +116,16 @@ public final class HiddenChatPasscodeCryptor: HiddenChatStoreCryptor, @unchecked
         self.lock.lock()
         defer { self.lock.unlock() }
         if case .unlocked = self.state {
+            return true
+        }
+        return false
+    }
+
+    /// Legacy cleartext arrays are honoured only with no passcode (08-F6).
+    public var allowsLegacyCleartext: Bool {
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        if case .noPasscode = self.state {
             return true
         }
         return false
@@ -254,6 +268,11 @@ public final class HiddenChatPasscodeManager: @unchecked Sendable {
     /// without the code value being passed around or retained.
     /// Valid for 60 seconds; cleared by `lockSession` and by removal.
     private var lastAuthenticatedAt: TimeInterval = 0
+    /// When the session was unlocked; sessions expire (08-F3).
+    private var unlockedAt: TimeInterval = 0
+    private var backgroundObserver: NSObjectProtocol?
+    /// Max unlocked-session age before re-lock (audit 08-F3).
+    public static let sessionMaxAge: TimeInterval = 900
 
     public init(keychainService: String = "com.swiftgram.hidden-chats.passcode",
                 keychainAccount: String = "hidden-chats-passcode-v1") {
@@ -265,6 +284,16 @@ public final class HiddenChatPasscodeManager: @unchecked Sendable {
             self.cryptor.setLocked()
         } else {
             self.cryptor.setNoPasscode()
+        }
+        // Audit 08-F3: re-lock on backgrounding. Registered here so every
+        // process that touches the manager gets it, without depending on
+        // AppDelegate (calculator-gate re-entry hook is still requested
+        // from the coordinator for the in-process cover path).
+        self.backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil
+        ) { [weak self] _ in
+            self?.lockSession()
+            HiddenChatLockManager.shared.lockAllSessions()
         }
     }
 
@@ -280,7 +309,20 @@ public final class HiddenChatPasscodeManager: @unchecked Sendable {
     /// True while the passcode-derived list key is held in memory (i.e. the
     /// passcode was entered successfully since launch / last lock).
     public var isSessionUnlocked: Bool {
-        return self.cryptor.isUnlocked || !self.hasPasscode
+        if !self.hasPasscode {
+            return true
+        }
+        guard self.cryptor.isUnlocked else {
+            return false
+        }
+        self.lock.lock()
+        let age = Date().timeIntervalSince1970 - self.unlockedAt
+        self.lock.unlock()
+        if age > Self.sessionMaxAge {
+            self.lockSession()
+            return false
+        }
+        return true
     }
 
     /// Seconds remaining on the wrong-attempt lockout, or 0.
@@ -290,7 +332,15 @@ public final class HiddenChatPasscodeManager: @unchecked Sendable {
         guard let record = self.loadRecordLocked() else {
             return 0
         }
-        return max(0, Int(ceil(record.lockoutUntil - Date().timeIntervalSince1970)))
+        // Clamp before Int(...) (deep-01 R3 / deep-04 M9): a corrupt or
+        // tampered record with a huge/non-finite lockoutUntil must not
+        // trap when the prompt appears. Real lockouts are 60 s; one day
+        // is a generous ceiling for display.
+        let remaining = ceil(record.lockoutUntil - Date().timeIntervalSince1970)
+        guard remaining.isFinite else {
+            return remaining > 0 ? 86_400 : 0
+        }
+        return Int(min(86_400, max(0, remaining)))
     }
 
     /// Drop the in-memory key. Call on app background and from an explicit
@@ -299,6 +349,7 @@ public final class HiddenChatPasscodeManager: @unchecked Sendable {
     public func lockSession() {
         self.lock.lock()
         self.lastAuthenticatedAt = 0
+        self.unlockedAt = 0
         self.lock.unlock()
         self.cryptor.deactivate()
     }
@@ -309,35 +360,92 @@ public final class HiddenChatPasscodeManager: @unchecked Sendable {
     /// If `store` is supplied and already holds hidden chats, the list is
     /// re-written encrypted under the new passcode — without it, a
     /// pre-existing cleartext list stays cleartext until the next write.
+    /// All stores a credential change must rewrite: the caller's store
+    /// plus every account with a stored list/filter index (08-F2).
+    /// Caller holds `lock`. Stores are built with this manager's cryptor.
+    private func allStoresLocked(primary: HiddenChatStore?) -> [HiddenChatStore] {
+        var byAccount: [Int64: HiddenChatStore] = [:]
+        if let primary {
+            byAccount[primary.accountId] = primary
+        }
+        for accountId in HiddenChatStore.allAccountIds() where byAccount[accountId] == nil {
+            byAccount[accountId] = HiddenChatStore(accountId: accountId, cryptor: self.cryptor)
+        }
+        return byAccount.values.sorted { $0.accountId < $1.accountId }
+    }
+
+    /// Snapshot every store's ids under the CURRENT cryptor state.
+    /// Throws instead of returning [] for an unreadable blob, so a
+    /// rewrite can never silently wipe/orphan a list (08-F2/F5). The
+    /// filter index is the fallback id source when the reveal blob is
+    /// absent (index-only state).
+    private func snapshotLocked(stores: [HiddenChatStore]) throws -> [(store: HiddenChatStore, ids: [Int64])] {
+        var result: [(store: HiddenChatStore, ids: [Int64])] = []
+        for store in stores {
+            if store.hasUnreadableStoredList() {
+                throw HiddenChatPasscodeError.storeRewriteFailed
+            }
+            let revealIds = store.hiddenPeerIds()
+            let ids = revealIds.isEmpty ? Array(store.hiddenPeerIdSet()).sorted() : revealIds
+            result.append((store, ids))
+        }
+        return result
+    }
+
+    /// Rewrite all snapshots under the cryptor's current state.
+    /// Returns false on the first refused write.
+    private func rewriteAllLocked(_ snapshots: [(store: HiddenChatStore, ids: [Int64])]) -> Bool {
+        for snapshot in snapshots {
+            if !snapshot.store.replaceAll(peerIdValues: snapshot.ids) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Set the passcode for the first time (`currentCode` must be `nil`
+    /// unless a passcode already exists). ALL accounts' lists are
+    /// re-encrypted, not just `store`'s (08-F2). On any rewrite failure
+    /// the previous credential/state is restored and
+    /// `storeRewriteFailed` is thrown (08-F5).
     public func setPasscode(_ newCode: String, currentCode: String? = nil, store: HiddenChatStore? = nil) throws {
         try Self.validateFormat(newCode)
         self.lock.lock()
         defer { self.lock.unlock() }
-        if let existing = self.loadRecordLocked() {
+        let existing = self.loadRecordLocked()
+        if let existing {
             guard let currentCode, self.verifyLocked(currentCode, record: existing) == .success else {
                 throw HiddenChatPasscodeError.wrongCurrentPasscode
             }
         } else if currentCode != nil {
             throw HiddenChatPasscodeError.noPasscodeSet
         }
-        // Read the list AFTER the current-code verify (which unlocked the
-        // cryptor with the old key) and BEFORE activating the new key.
-        // Reading before the verify — while `.locked` — returns [] (the
-        // store reads locked as "no hidden chats"), and the rewrite below
-        // would then wipe the list. (R3 fix, 2026-12-07.)
-        let existingIds = store?.hiddenPeerIds()
+        let snapshots = try self.snapshotLocked(stores: self.allStoresLocked(primary: store))
         let record = try Self.makeRecord(code: newCode)
+        let newKey = try Self.encryptionKey(code: newCode, saltEncrypt: record.saltEncrypt)
         try self.saveRecordLocked(record)
-        self.cryptor.activate(key: Self.encryptionKey(code: newCode, saltEncrypt: record.saltEncrypt))
-        if let store, let existingIds {
-            self.rewriteStoreLocked(store, ids: existingIds)
+        self.cryptor.activate(key: newKey)
+        self.unlockedAt = Date().timeIntervalSince1970
+        if !self.rewriteAllLocked(snapshots) {
+            // Roll back: restore previous record + cryptor, rewrite back.
+            if let existing {
+                try? self.saveRecordLocked(existing)
+                if let currentCode, let oldKey = try? Self.encryptionKey(code: currentCode, saltEncrypt: existing.saltEncrypt) {
+                    self.cryptor.activate(key: oldKey)
+                } else {
+                    self.cryptor.setLocked()
+                }
+            } else {
+                try? self.deleteRecordLocked()
+                self.cryptor.setNoPasscode()
+            }
+            _ = self.rewriteAllLocked(snapshots)
+            throw HiddenChatPasscodeError.storeRewriteFailed
         }
     }
 
-    /// Change the passcode. Requires the old code. If `store` is supplied,
-    /// the hidden list is re-encrypted under the new passcode; otherwise a
-    /// previously encrypted list becomes unreadable (the old key is gone)
-    /// — pass the store whenever one exists.
+    /// Change the passcode. Requires the old code. ALL accounts' lists
+    /// are re-encrypted (08-F2); failure rolls back (08-F5).
     public func changePasscode(oldCode: String, newCode: String, store: HiddenChatStore? = nil) throws {
         try Self.validateFormat(newCode)
         self.lock.lock()
@@ -348,26 +456,27 @@ public final class HiddenChatPasscodeManager: @unchecked Sendable {
         guard self.verifyLocked(oldCode, record: existing) == .success else {
             throw HiddenChatPasscodeError.wrongCurrentPasscode
         }
-        // Read AFTER the verify (cryptor unlocked with the old key) and
-        // BEFORE activating the new key — same ordering hazard as
-        // `setPasscode` (R3 fix, 2026-12-07). The setup UI pre-verifies
-        // the old code before calling here, but this method must be safe
-        // on its own.
-        let existingIds = store?.hiddenPeerIds()
+        let snapshots = try self.snapshotLocked(stores: self.allStoresLocked(primary: store))
         let record = try Self.makeRecord(code: newCode)
+        let newKey = try Self.encryptionKey(code: newCode, saltEncrypt: record.saltEncrypt)
         try self.saveRecordLocked(record)
-        self.cryptor.activate(key: Self.encryptionKey(code: newCode, saltEncrypt: record.saltEncrypt))
-        if let store, let existingIds {
-            self.rewriteStoreLocked(store, ids: existingIds)
+        self.cryptor.activate(key: newKey)
+        self.unlockedAt = Date().timeIntervalSince1970
+        if !self.rewriteAllLocked(snapshots) {
+            try? self.saveRecordLocked(existing)
+            if let oldKey = try? Self.encryptionKey(code: oldCode, saltEncrypt: existing.saltEncrypt) {
+                self.cryptor.activate(key: oldKey)
+                _ = self.rewriteAllLocked(snapshots)
+            } else {
+                self.cryptor.setLocked()
+            }
+            throw HiddenChatPasscodeError.storeRewriteFailed
         }
     }
 
-    /// Remove the passcode entirely. Requires the current code — there is
-    /// deliberately no "forgot passcode" reset (H4: forgetting the passcode
-    /// means delete + reinstall). If `store` is supplied, the hidden list
-    /// is re-written cleartext so it stays readable; without it, an
-    /// encrypted list is orphaned (unreadable, though its chats are not
-    /// deleted — they reappear only after a reinstall wipes the store).
+    /// Remove the passcode entirely. Requires the current code — no
+    /// "forgot passcode" reset (H4). ALL accounts' lists are rewritten
+    /// cleartext (08-F2); failure restores the record (08-F5).
     public func removePasscode(currentCode: String, store: HiddenChatStore? = nil) throws {
         self.lock.lock()
         defer { self.lock.unlock() }
@@ -377,37 +486,46 @@ public final class HiddenChatPasscodeManager: @unchecked Sendable {
         guard self.verifyLocked(currentCode, record: existing) == .success else {
             throw HiddenChatPasscodeError.wrongCurrentPasscode
         }
-        try self.removeRecordLocked(store: store)
+        try self.removeRecordLocked(store: store, existing: existing, currentCode: currentCode)
     }
 
-    /// Remove the passcode after the user authenticated moments ago in the
-    /// same flow (the remove-passcode prompt). The session must be unlocked
-    /// and the last successful verify must be within 60 seconds; otherwise
-    /// this throws `wrongCurrentPasscode` and the caller must prompt again.
-    /// The code value itself is never passed or retained by the caller.
+    /// Remove after a fresh authentication in the same flow (<=60 s,
+    /// non-negative elapsed — audit 08-F12).
     public func removePasscodeAfterAuthentication(store: HiddenChatStore? = nil) throws {
         self.lock.lock()
         defer { self.lock.unlock() }
-        guard self.loadRecordLocked() != nil else {
+        guard let existing = self.loadRecordLocked() else {
             throw HiddenChatPasscodeError.noPasscodeSet
         }
-        let now = Date().timeIntervalSince1970
-        guard self.cryptor.isUnlocked, now - self.lastAuthenticatedAt <= 60 else {
+        let elapsed = Date().timeIntervalSince1970 - self.lastAuthenticatedAt
+        guard self.cryptor.isUnlocked, elapsed >= 0, elapsed <= 60 else {
             throw HiddenChatPasscodeError.wrongCurrentPasscode
         }
-        try self.removeRecordLocked(store: store)
+        try self.removeRecordLocked(store: store, existing: existing, currentCode: nil)
     }
 
-    /// Shared removal body. Caller holds `lock` and has already authorised
-    /// the removal (current code, or a fresh authentication).
-    private func removeRecordLocked(store: HiddenChatStore?) throws {
-        let existingIds = store?.hiddenPeerIds()
+    /// Shared removal. Snapshots first, rewrites cleartext, and only
+    /// then deletes the record; on rewrite failure the encrypted lists
+    /// and the record are restored (08-F5 ordering).
+    private func removeRecordLocked(store: HiddenChatStore?, existing: Record, currentCode: String?) throws {
+        let snapshots = try self.snapshotLocked(stores: self.allStoresLocked(primary: store))
+        self.cryptor.setNoPasscode()
+        if !self.rewriteAllLocked(snapshots) {
+            // Restore encrypted state if we still can derive the old key;
+            // otherwise lock (record is still present, lists that were
+            // rewritten cleartext remain readable via the filter index
+            // and re-encrypt on next unlock+write).
+            if let currentCode, let oldKey = try? Self.encryptionKey(code: currentCode, saltEncrypt: existing.saltEncrypt) {
+                self.cryptor.activate(key: oldKey)
+                _ = self.rewriteAllLocked(snapshots)
+            } else {
+                self.cryptor.setLocked()
+            }
+            throw HiddenChatPasscodeError.storeRewriteFailed
+        }
         try self.deleteRecordLocked()
         self.lastAuthenticatedAt = 0
-        self.cryptor.setNoPasscode()
-        if let store, let existingIds {
-            self.rewriteStoreLocked(store, ids: existingIds)
-        }
+        self.unlockedAt = 0
     }
 
     // MARK: - Verify
@@ -429,11 +547,17 @@ public final class HiddenChatPasscodeManager: @unchecked Sendable {
     private func verifyLocked(_ code: String, record: inout Record) -> HiddenChatPasscodeVerifyResult {
         let now = Date().timeIntervalSince1970
         if record.lockoutUntil > now {
-            return .lockedOut(until: Date(timeIntervalSince1970: record.lockoutUntil))
+            // Clamp the reported date too (deep-04 M9): formatting a
+            // far-future/corrupt timestamp in the prompt is not safe.
+            return .lockedOut(until: Date(timeIntervalSince1970: min(record.lockoutUntil, now + 86_400)))
         }
-        guard let candidate = Self.derive(code: code, salt: record.saltVerify),
+        // Never PBKDF2 an oversized code (deep-04 M4): a pasted megabyte
+        // string counts as a wrong attempt without deriving.
+        let candidate = code.count <= Self.maximumLength ? Self.derive(code: code, salt: record.saltVerify) : nil
+        guard let candidate,
               Self.constantTimeEqual(candidate, record.verifier) else {
-            record.failedAttempts += 1
+            // Clamp before incrementing: a corrupt Int.max counter traps.
+            record.failedAttempts = min(max(0, record.failedAttempts), Self.maxFailedAttempts) + 1
             if record.failedAttempts >= Self.maxFailedAttempts {
                 record.failedAttempts = 0
                 record.lockoutUntil = now + Self.lockoutDuration
@@ -441,16 +565,19 @@ public final class HiddenChatPasscodeManager: @unchecked Sendable {
                 return .lockedOut(until: Date(timeIntervalSince1970: record.lockoutUntil))
             }
             try? self.saveRecordLocked(record)
-            return .wrong(remainingAttempts: Self.maxFailedAttempts - record.failedAttempts)
+            return .wrong(remainingAttempts: max(0, Self.maxFailedAttempts - record.failedAttempts))
         }
         record.failedAttempts = 0
         record.lockoutUntil = 0
         try? self.saveRecordLocked(record)
+        guard let key = try? Self.encryptionKey(code: code, saltEncrypt: record.saltEncrypt) else {
+            // Derivation failure must not activate an empty key (08-F5).
+            self.cryptor.setLocked()
+            return .lockedOut(until: Date(timeIntervalSince1970: now + Self.lockoutDuration))
+        }
         self.lastAuthenticatedAt = now
-        // Success: derive the list key (never stored) and unlock the cryptor.
-        // verifyLocked(code:record:) (non-inout overload) delegates here, so
-        // this also covers set/change/remove's internal checks.
-        self.cryptor.activate(key: Self.encryptionKey(code: code, saltEncrypt: record.saltEncrypt))
+        self.unlockedAt = now
+        self.cryptor.activate(key: key)
         return .success
     }
 
@@ -482,8 +609,11 @@ public final class HiddenChatPasscodeManager: @unchecked Sendable {
         return Record(saltVerify: saltVerify, saltEncrypt: saltEncrypt, verifier: verifier, failedAttempts: 0, lockoutUntil: 0)
     }
 
-    private static func encryptionKey(code: String, saltEncrypt: Data) -> Data {
-        return Self.derive(code: code, salt: saltEncrypt) ?? Data()
+    private static func encryptionKey(code: String, saltEncrypt: Data) throws -> Data {
+        guard let key = Self.derive(code: code, salt: saltEncrypt), !key.isEmpty else {
+            throw HiddenChatPasscodeError.storeRewriteFailed
+        }
+        return key
     }
 
     private static func derive(code: String, salt: Data) -> Data? {
@@ -528,26 +658,66 @@ public final class HiddenChatPasscodeManager: @unchecked Sendable {
         return diff == 0
     }
 
-    // MARK: - Store rewrite helper
-
-    /// Re-write a hidden set under the cryptor's current state (encrypted
-    /// when unlocked, cleartext when no passcode). Caller must hold `lock`
-    /// and have already moved the cryptor to the desired state. A single
-    /// `replaceAll` write (R3): the old `removeAll` + per-id `add` loop
-    /// left the store empty on disk if any add was refused.
-    private func rewriteStoreLocked(_ store: HiddenChatStore, ids: [Int64]) {
-        _ = store.replaceAll(peerIdValues: ids)
+    // MARK: - Keychain
+    //
+    // Access group (deep-07 §6): the verifier/salt record lives in the
+    // app-group keychain access group `group.<base bundle id>` -- the
+    // same team-independent group the stock passcode uses -- whenever
+    // the app-group entitlement is granted (tested via the container
+    // lookup), so re-signing with a different certificate/team does
+    // not orphan it (an orphaned record makes the encrypted hidden
+    // list undecryptable and its chats can reappear). Legacy records
+    // in the team-default group are migrated on first read/write and
+    // deleted only after the grouped copy is live. Without the group
+    // entitlement the team-default group is used as a graceful
+    // fallback. Derived from the bundle id directly so this file
+    // needs no new import/dependency for the keychain lines.
+    private var preferredAccessGroup: String? {
+        guard let bundleId = Bundle.main.bundleIdentifier else { return nil }
+        var baseBundleId = bundleId
+        if Bundle.main.bundlePath.hasSuffix(".appex"),
+           let lastDot = bundleId.range(of: ".", options: [.backwards]) {
+            baseBundleId = String(bundleId[..<lastDot.lowerBound])
+        }
+        let group = "group.\(baseBundleId)"
+        guard FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) != nil else {
+            return nil
+        }
+        return group
     }
 
-    // MARK: - Keychain
-
-    private func baseQuery() -> [String: Any] {
-        return [
+    private func baseQuery(accessGroup: String?) -> [String: Any] {
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: self.keychainService,
             kSecAttrAccount as String: self.keychainAccount,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        return query
+    }
+
+    /// Copies of the record outside `preferred` (legacy team-default
+    /// group), as (accessGroup, data) pairs. A query without an access
+    /// group searches every group this process may access.
+    private func legacyCopies(excluding preferred: String) -> [(accessGroup: String, data: Data?)] {
+        var query = self.baseQuery(accessGroup: nil)
+        query[kSecReturnAttributes as String] = true
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitAll
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let items = result as? [[String: Any]] else {
+            return []
+        }
+        return items.compactMap { item in
+            guard let group = item[kSecAttrAccessGroup as String] as? String,
+                  group != preferred else {
+                return nil
+            }
+            return (accessGroup: group, data: item[kSecValueData as String] as? Data)
+        }
     }
 
     private func loadRecord() -> Record? {
@@ -557,27 +727,53 @@ public final class HiddenChatPasscodeManager: @unchecked Sendable {
     }
 
     private func loadRecordLocked() -> Record? {
-        var query = self.baseQuery()
+        let preferred = self.preferredAccessGroup
+        var query = self.baseQuery(accessGroup: preferred)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data else {
+        var data: Data?
+        if SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess {
+            data = item as? Data
+        }
+        if data == nil, let preferred {
+            // Migration read: look for a legacy team-default record,
+            // copy it into the app-group group, delete the legacy copy
+            // only after the grouped write succeeds. The record is
+            // returned even if migration fails; next access retries.
+            for legacy in self.legacyCopies(excluding: preferred) {
+                guard let legacyData = legacy.data else { continue }
+                if (try? self.writeRecordDataLocked(legacyData, accessGroup: preferred)) != nil {
+                    _ = SecItemDelete(self.baseQuery(accessGroup: legacy.accessGroup) as CFDictionary)
+                }
+                data = legacyData
+                break
+            }
+        }
+        guard let data,
+              var record = try? JSONDecoder().decode(Record.self, from: data) else {
             return nil
         }
-        return try? JSONDecoder().decode(Record.self, from: data)
+        // Sanitize numeric fields from storage (deep-04 M9) so no caller
+        // can trap on them; the credential material is untouched.
+        record.failedAttempts = min(max(0, record.failedAttempts), Self.maxFailedAttempts)
+        if !record.lockoutUntil.isFinite {
+            record.lockoutUntil = Date().timeIntervalSince1970 + Self.lockoutDuration
+        }
+        return record
     }
 
-    private func saveRecordLocked(_ record: Record) throws {
-        guard let data = try? JSONEncoder().encode(record) else {
-            throw HiddenChatPasscodeError.keychainError(errSecInternalError)
-        }
-        let attributes: [String: Any] = [kSecValueData as String: data]
-        let query = self.baseQuery()
+    private func writeRecordDataLocked(_ data: Data, accessGroup: String?) throws {
+        let query = self.baseQuery(accessGroup: accessGroup)
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
         var status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
         if status == errSecItemNotFound {
-            var addQuery = self.baseQuery()
+            var addQuery = query
             addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             status = SecItemAdd(addQuery as CFDictionary, nil)
         }
         guard status == errSecSuccess else {
@@ -585,10 +781,56 @@ public final class HiddenChatPasscodeManager: @unchecked Sendable {
         }
     }
 
+    private func saveRecordLocked(_ record: Record) throws {
+        guard let data = try? JSONEncoder().encode(record) else {
+            throw HiddenChatPasscodeError.keychainError(errSecInternalError)
+        }
+        let preferred = self.preferredAccessGroup
+        do {
+            try self.writeRecordDataLocked(data, accessGroup: preferred)
+        } catch {
+            // Graceful fallback: container reachable but keychain group
+            // not honoured -- keep the record usable in the
+            // team-default group instead of failing the save.
+            guard preferred != nil else { throw error }
+            NSLog("[SG.HiddenChats] WARNING: app-group keychain write failed; falling back to team-default group")
+            try self.writeRecordDataLocked(data, accessGroup: nil)
+            return
+        }
+        // Grouped copy is live; remove legacy copies so a stale
+        // team-default record can never resurrect.
+        if let preferred {
+            for legacy in self.legacyCopies(excluding: preferred) {
+                _ = SecItemDelete(self.baseQuery(accessGroup: legacy.accessGroup) as CFDictionary)
+            }
+        }
+    }
+
     private func deleteRecordLocked() throws {
-        let status = SecItemDelete(self.baseQuery() as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw HiddenChatPasscodeError.keychainError(status)
+        // Delete every copy (grouped + legacy) so removal cannot leave
+        // a team-default record behind to resurrect after a re-sign.
+        let preferred = self.preferredAccessGroup
+        var groups: [String] = []
+        if let preferred {
+            groups.append(preferred)
+            groups.append(contentsOf: self.legacyCopies(excluding: preferred).map { $0.accessGroup })
+        }
+        if groups.isEmpty {
+            let status = SecItemDelete(self.baseQuery(accessGroup: nil) as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                throw HiddenChatPasscodeError.keychainError(status)
+            }
+            return
+        }
+        var firstFailure: OSStatus?
+        for group in groups {
+            let status = SecItemDelete(self.baseQuery(accessGroup: group) as CFDictionary)
+            if status != errSecSuccess && status != errSecItemNotFound && firstFailure == nil {
+                firstFailure = status
+            }
+        }
+        if let firstFailure {
+            throw HiddenChatPasscodeError.keychainError(firstFailure)
         }
     }
 }
@@ -608,11 +850,40 @@ public enum HiddenChatPasscodePromptResult {
     case cancelled
 }
 
+/// Paste/typing guard shared by both passcode fields (deep-04 M4):
+/// ASCII digits only, never longer than `maximumLength`. Rejecting here
+/// means a huge clipboard paste never reaches the dots label or PBKDF2.
+private func sgPasscodeField(_ textField: UITextField,
+                             shouldChangeCharactersIn range: NSRange,
+                             replacementString string: String) -> Bool {
+    guard string.allSatisfy({ $0.isNumber && $0.isASCII }) else {
+        return false
+    }
+    let currentCount = textField.text?.count ?? 0
+    return currentCount - range.length + string.count <= HiddenChatPasscodeManager.maximumLength
+}
+
+/// Truncation belt-and-braces for any path that sets the field text
+/// without going through the delegate (deep-04 M4). Returns the capped
+/// digit count for the dots label.
+private func sgCapPasscodeField(_ textField: UITextField) -> Int {
+    let text = textField.text ?? ""
+    let capped = String(text.filter({ $0.isNumber && $0.isASCII }).prefix(HiddenChatPasscodeManager.maximumLength))
+    if capped != text {
+        textField.text = capped
+    }
+    return capped.count
+}
+
 /// One-shot passcode prompt. Presents the numeric keypad on appear.
-public final class HiddenChatPasscodePromptViewController: UIViewController {
+public final class HiddenChatPasscodePromptViewController: UIViewController, UITextFieldDelegate {
 
     private let manager: HiddenChatPasscodeManager
     private let completion: (HiddenChatPasscodePromptResult) -> Void
+    /// PBKDF2 runs off-main (deep-04 M3); these latch re-entry and make
+    /// the completion fire exactly once.
+    private var isWorking = false
+    private var didFinish = false
 
     private let titleLabel = UILabel()
     private let subtitleLabel = UILabel()
@@ -630,6 +901,9 @@ public final class HiddenChatPasscodePromptViewController: UIViewController {
         self.completion = completion
         super.init(nibName: nil, bundle: nil)
         self.modalPresentationStyle = .formSheet
+        // No swipe-to-dismiss: the completion contract (and the off-main
+        // verify/commit) requires an explicit Unlock/Cancel outcome.
+        self.isModalInPresentation = true
         self.titleLabel.text = title
         self.subtitleLabel.text = subtitle
     }
@@ -659,6 +933,7 @@ public final class HiddenChatPasscodePromptViewController: UIViewController {
 
         self.codeField.isSecureTextEntry = true
         self.codeField.keyboardType = .numberPad
+        self.codeField.delegate = self
         self.codeField.textAlignment = .center
         self.codeField.font = .systemFont(ofSize: 28)
         self.codeField.addTarget(self, action: #selector(self.codeChanged), for: .editingChanged)
@@ -696,38 +971,73 @@ public final class HiddenChatPasscodePromptViewController: UIViewController {
         }
     }
 
+    public func textField(_ textField: UITextField, shouldChangeCharactersIn range: NSRange, replacementString string: String) -> Bool {
+        return sgPasscodeField(textField, shouldChangeCharactersIn: range, replacementString: string)
+    }
+
     @objc private func codeChanged() {
-        let count = self.codeField.text?.count ?? 0
+        let count = sgCapPasscodeField(self.codeField)
         self.dotsLabel.text = String(repeating: "●", count: count)
         if count >= HiddenChatPasscodeManager.maximumLength {
             self.unlockPressed()
         }
     }
 
+    private func setWorking(_ working: Bool) {
+        self.isWorking = working
+        self.unlockButton.isEnabled = !working
+        self.cancelButton.isEnabled = !working
+        self.codeField.isEnabled = !working
+    }
+
     @objc private func unlockPressed() {
+        guard !self.isWorking, !self.didFinish else {
+            return
+        }
         let code = self.codeField.text ?? ""
-        switch self.manager.verify(code) {
-        case .success:
-            self.completion(.authenticated)
-            self.dismiss(animated: true)
-        case let .wrong(remaining):
-            self.errorLabel.text = "Wrong passcode — \(remaining) attempt\(remaining == 1 ? "" : "s") left."
-            self.codeField.text = ""
-            self.dotsLabel.text = ""
-        case let .lockedOut(until):
-            self.errorLabel.text = "Too many wrong attempts. Try again at \(Self.timeFormatter.string(from: until))."
-            self.codeField.text = ""
-            self.dotsLabel.text = ""
-            self.codeField.resignFirstResponder()
-            self.updateLockoutLabel()
-        case .noPasscodeSet:
-            self.errorLabel.text = "No passcode is set."
+        let manager = self.manager
+        self.setWorking(true)
+        // 100k-iteration PBKDF2 (x2 on success) off the main thread
+        // (deep-04 M3); the manager is lock-guarded and thread-safe.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = manager.verify(code)
+            DispatchQueue.main.async {
+                guard let self, !self.didFinish else {
+                    return
+                }
+                switch result {
+                case .success:
+                    self.didFinish = true
+                    let completion = self.completion
+                    self.dismiss(animated: true) { completion(.authenticated) }
+                case let .wrong(remaining):
+                    self.setWorking(false)
+                    self.errorLabel.text = "Wrong passcode — \(remaining) attempt\(remaining == 1 ? "" : "s") left."
+                    self.codeField.text = ""
+                    self.dotsLabel.text = ""
+                    self.codeField.becomeFirstResponder()
+                case let .lockedOut(until):
+                    self.setWorking(false)
+                    self.errorLabel.text = "Too many wrong attempts. Try again at \(Self.timeFormatter.string(from: until))."
+                    self.codeField.text = ""
+                    self.dotsLabel.text = ""
+                    self.codeField.resignFirstResponder()
+                    self.updateLockoutLabel()
+                case .noPasscodeSet:
+                    self.setWorking(false)
+                    self.errorLabel.text = "No passcode is set."
+                }
+            }
         }
     }
 
     @objc private func cancelPressed() {
-        self.completion(.cancelled)
-        self.dismiss(animated: true)
+        guard !self.isWorking, !self.didFinish else {
+            return
+        }
+        self.didFinish = true
+        let completion = self.completion
+        self.dismiss(animated: true) { completion(.cancelled) }
     }
 
     private func updateLockoutLabel() {
@@ -754,7 +1064,7 @@ public final class HiddenChatPasscodePromptViewController: UIViewController {
 /// Change flow phases: current code → new code → confirm new code. The
 /// current code is held in memory only for the duration of the flow and is
 /// cleared on success, cancel, or dismiss, so it never outlives the screen.
-public final class HiddenChatPasscodeSetupViewController: UIViewController {
+public final class HiddenChatPasscodeSetupViewController: UIViewController, UITextFieldDelegate {
 
     public enum Mode {
         /// First-time setup; no current code required.
@@ -770,12 +1080,15 @@ public final class HiddenChatPasscodeSetupViewController: UIViewController {
 
     private let manager: HiddenChatPasscodeManager
     private let mode: Mode
-    private let store: HiddenChatStore?
+    private let store: HiddenChatStore
     private let completion: (SetupResult) -> Void
 
     private var phase: Phase = .enterNew
     private var currentCode: String?
     private var newCode: String?
+    /// PBKDF2 runs off-main (deep-04 M3); latch re-entry / double-finish.
+    private var isWorking = false
+    private var didFinish = false
 
     private enum Phase {
         /// New code (setup) or current code (change, first step).
@@ -795,7 +1108,7 @@ public final class HiddenChatPasscodeSetupViewController: UIViewController {
 
     public init(manager: HiddenChatPasscodeManager = .shared,
                 mode: Mode,
-                store: HiddenChatStore? = nil,
+                store: HiddenChatStore,
                 completion: @escaping (SetupResult) -> Void) {
         self.manager = manager
         self.mode = mode
@@ -803,6 +1116,9 @@ public final class HiddenChatPasscodeSetupViewController: UIViewController {
         self.completion = completion
         super.init(nibName: nil, bundle: nil)
         self.modalPresentationStyle = .formSheet
+        // No swipe-to-dismiss: the completion contract (and the off-main
+        // verify/commit) requires an explicit Unlock/Cancel outcome.
+        self.isModalInPresentation = true
     }
 
     @available(*, unavailable)
@@ -835,6 +1151,7 @@ public final class HiddenChatPasscodeSetupViewController: UIViewController {
 
         self.codeField.isSecureTextEntry = true
         self.codeField.keyboardType = .numberPad
+        self.codeField.delegate = self
         self.codeField.textColor = .clear
         self.codeField.tintColor = .clear
         self.codeField.addTarget(self, action: #selector(self.codeChanged), for: .editingChanged)
@@ -901,31 +1218,59 @@ public final class HiddenChatPasscodeSetupViewController: UIViewController {
             && code.allSatisfy({ $0.isNumber && $0.isASCII })
     }
 
+    public func textField(_ textField: UITextField, shouldChangeCharactersIn range: NSRange, replacementString string: String) -> Bool {
+        return sgPasscodeField(textField, shouldChangeCharactersIn: range, replacementString: string)
+    }
+
     @objc private func codeChanged() {
-        let count = self.codeField.text?.count ?? 0
+        let count = sgCapPasscodeField(self.codeField)
         self.dotsLabel.text = String(repeating: "●", count: count)
     }
 
+    private func setWorking(_ working: Bool) {
+        self.isWorking = working
+        self.nextButton.isEnabled = !working
+        self.cancelButton.isEnabled = !working
+        self.codeField.isEnabled = !working
+    }
+
     @objc private func nextPressed() {
+        guard !self.isWorking, !self.didFinish else {
+            return
+        }
         let code = self.codeField.text ?? ""
         switch self.phase {
         case .enterNew:
             if self.mode == .change, self.currentCode == nil {
-                // Step 1 of change: verify the current code.
-                switch self.manager.verify(code) {
-                case .success:
-                    self.currentCode = code
-                    self.clearEntry()
-                    self.errorLabel.text = ""
-                    self.updatePhaseUI()
-                case let .wrong(remaining):
-                    self.errorLabel.text = "Wrong passcode — \(remaining) attempt\(remaining == 1 ? "" : "s") left."
-                    self.clearEntry()
-                case let .lockedOut(until):
-                    self.errorLabel.text = "Too many wrong attempts. Try again at \(until)."
-                    self.clearEntry()
-                case .noPasscodeSet:
-                    self.errorLabel.text = "No passcode is set."
+                // Step 1 of change: verify the current code off-main
+                // (deep-04 M3 — 100k-iteration PBKDF2).
+                let manager = self.manager
+                self.setWorking(true)
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    let result = manager.verify(code)
+                    DispatchQueue.main.async {
+                        guard let self, !self.didFinish else {
+                            return
+                        }
+                        self.setWorking(false)
+                        switch result {
+                        case .success:
+                            self.currentCode = code
+                            self.clearEntry()
+                            self.errorLabel.text = ""
+                            self.updatePhaseUI()
+                            self.codeField.becomeFirstResponder()
+                        case let .wrong(remaining):
+                            self.errorLabel.text = "Wrong passcode — \(remaining) attempt\(remaining == 1 ? "" : "s") left."
+                            self.clearEntry()
+                            self.codeField.becomeFirstResponder()
+                        case let .lockedOut(until):
+                            self.errorLabel.text = "Too many wrong attempts. Try again at \(until)."
+                            self.clearEntry()
+                        case .noPasscodeSet:
+                            self.errorLabel.text = "No passcode is set."
+                        }
+                    }
                 }
                 return
             }
@@ -947,32 +1292,74 @@ public final class HiddenChatPasscodeSetupViewController: UIViewController {
                 self.updatePhaseUI()
                 return
             }
-            do {
-                if self.mode == .setup {
-                    try self.manager.setPasscode(newCode, store: self.store)
-                } else if let currentCode = self.currentCode {
-                    try self.manager.changePasscode(oldCode: currentCode, newCode: newCode, store: self.store)
-                } else {
-                    throw HiddenChatPasscodeError.noPasscodeSet
+            // Commit off-main (deep-04 M3): up to three PBKDF2 derivations
+            // plus the all-accounts store rewrite. Values are captured;
+            // held codes on self are cleared only on the outcome paths
+            // that cleared them before.
+            let manager = self.manager
+            let mode = self.mode
+            let store = self.store
+            let currentCode = self.currentCode
+            self.setWorking(true)
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                var failure: Error?
+                do {
+                    if mode == .setup {
+                        try manager.setPasscode(newCode, store: store)
+                    } else if let currentCode {
+                        try manager.changePasscode(oldCode: currentCode, newCode: newCode, store: store)
+                    } else {
+                        throw HiddenChatPasscodeError.noPasscodeSet
+                    }
+                } catch {
+                    failure = error
                 }
-                self.clearHeldCodes()
-                self.completion(.done)
-                self.dismiss(animated: true)
-            } catch HiddenChatPasscodeError.wrongCurrentPasscode {
-                self.errorLabel.text = "The current passcode changed. Start again."
-                self.clearHeldCodes()
-                self.phase = .enterNew
-                self.clearEntry()
-                self.updatePhaseUI()
-            } catch {
-                self.errorLabel.text = "Could not save the passcode. Try again."
+                DispatchQueue.main.async {
+                    guard let self, !self.didFinish else {
+                        return
+                    }
+                    guard let failure else {
+                        self.didFinish = true
+                        self.clearHeldCodes()
+                        let completion = self.completion
+                        self.dismiss(animated: true) { completion(.done) }
+                        return
+                    }
+                    self.setWorking(false)
+                    if let passcodeError = failure as? HiddenChatPasscodeError, passcodeError == .storeRewriteFailed {
+                        self.errorLabel.text = "Could not rewrite the hidden list. Your old passcode is unchanged."
+                        self.clearHeldCodes()
+                        self.phase = .enterNew
+                        self.clearEntry()
+                        self.updatePhaseUI()
+                    } else if let passcodeError = failure as? HiddenChatPasscodeError, passcodeError == .wrongCurrentPasscode {
+                        self.errorLabel.text = "The current passcode changed. Start again."
+                        self.clearHeldCodes()
+                        self.phase = .enterNew
+                        self.clearEntry()
+                        self.updatePhaseUI()
+                    } else {
+                        self.errorLabel.text = "Could not save the passcode. Try again."
+                    }
+                    self.codeField.becomeFirstResponder()
+                }
             }
         }
     }
 
     @objc private func cancelPressed() {
+        guard !self.isWorking, !self.didFinish else {
+            return
+        }
+        self.didFinish = true
         self.clearHeldCodes()
-        self.completion(.cancelled)
-        self.dismiss(animated: true)
+        // Cancelling change after step-1 verify must not leave the
+        // session unlocked if it was locked on entry (08-F3): re-lock
+        // unconditionally on cancel; reveal re-prompts anyway.
+        if self.mode == .change {
+            self.manager.lockSession()
+        }
+        let completion = self.completion
+        self.dismiss(animated: true) { completion(.cancelled) }
     }
 }

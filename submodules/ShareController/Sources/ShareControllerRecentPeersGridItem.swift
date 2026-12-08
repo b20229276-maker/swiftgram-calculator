@@ -62,6 +62,7 @@ final class ShareControllerRecentPeersGridItemNode: GridItemNode {
                 peersNode.updateThemeAndStrings(theme: theme, strings: strings)
             } else {
                 peersNode = ChatListSearchRecentPeersNode(
+                    accountId: context.accountId.int64,
                     accountPeerId: context.accountPeerId,
                     stateManager: context.stateManager,
                     energyUsageSettings: environment.energyUsageSettings,

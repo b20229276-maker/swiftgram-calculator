@@ -1,3 +1,4 @@
+import SGCalculatorGate
 import Foundation
 import UIKit
 import AVFoundation
@@ -274,6 +275,20 @@ public final class DeviceAccess {
         openSettings: @escaping () -> Void = { },
         displayNotificationFromBackground: @escaping (String) -> Void = { _ in },
         _ completion: @escaping (Bool) -> Void = { _ in }) {
+            // Calculator disguise: no system permission prompt or
+            // access-denied alert may appear over the calculator.
+            // Exempt in-call mic/camera: answering a CallKit call is an
+            // explicit user action and the call needs them; their usage
+            // strings are calculator-neutral.
+            if CalculatorGate.isGateLocked {
+                switch subject {
+                    case .microphone(.voiceCall), .camera(.videoCall):
+                        break
+                    default:
+                        completion(false)
+                        return
+                }
+            }
             switch subject {
                 case let .camera(cameraSubject):
                     let status = AVCaptureDevice.authorizationStatus(for: .video)
@@ -506,12 +521,10 @@ public final class DeviceAccess {
                     self.notificationsPromise.set(.single(false))
                     completion(false)
                 case .siri:
-                    if let requestSiriAuthorization = requestSiriAuthorization {
-                        requestSiriAuthorization { result in
-                            self.siriPromise.set(.single(result))
-                            completion(result)
-                        }
-                    }
+                    // Calculator disguise: Siri/Intents removed; never
+                    // request Siri authorization (no usage string ships).
+                    self.siriPromise.set(.single(false))
+                    completion(false)
                 case .cellularData:
                     if let presentationData = presentationData {
                         present(standardTextAlertController(theme: AlertControllerTheme(presentationData: presentationData), title: presentationData.strings.Permissions_CellularDataTitle_v0, text: presentationData.strings.Permissions_CellularDataText_v0, actions: [TextAlertAction(type: .genericAction, title: presentationData.strings.Common_NotNow, action: {}), TextAlertAction(type: .defaultAction, title: presentationData.strings.AccessDenied_Settings, action: {

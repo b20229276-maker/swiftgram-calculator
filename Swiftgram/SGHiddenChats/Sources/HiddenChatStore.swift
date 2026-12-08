@@ -89,6 +89,21 @@ import SGAppGroupIdentifier
 /// Changes post `HiddenChatStore.didChangeNotification` on the main queue so
 /// the chat list can reload; observers must re-read through the filter,
 /// never cache a stale snapshot across a change.
+/// ## Filter index (audit 07-F2 / 08-F1 fix, 2026-12-08)
+///
+/// Filtering must work while the passcode session is LOCKED and inside
+/// extensions that never hold the passcode key, so the encrypted reveal
+/// list cannot be the filter source (identity/locked reads returned []
+/// and hidden chats reappeared). The store therefore maintains a second,
+/// filter-readable index `sgHiddenChatFilter.<accountId>` (JSON `[Int64]`)
+/// written in the same `writeLocked` as the reveal blob. Every filter
+/// site uses `HiddenChatStore.filterPeerIdSet(accountId:)` /
+/// `hiddenPeerIdSet()` (now defined as the filter set); only the
+/// passcode-gated reveal screen uses `hiddenPeerIds()` (cryptor-gated).
+/// Honest scope: peer IDs in the filter index are readable from an
+/// extracted app-group container (Android parity); the passcode still
+/// gates every in-app reveal/open path, and the reveal blob stays
+/// AES-GCM encrypted. Do not claim container-extraction secrecy.
 public final class HiddenChatStore {
 
     /// The Android H4 warning text, verbatim (ARSC `0x7f10094b`). Shown on
@@ -96,7 +111,9 @@ public final class HiddenChatStore {
     /// discussion above for what this store actually guarantees.
     public static let passcodeLossWarning = "Note: if you forget the passcode, you'll need to delete and reinstall the app. All hidden chats will be lost"
 
-    /// Posted (main queue) after any add/remove/clear. `object` is the store.
+    /// Posted (main queue) after any add/remove/clear. `object` is nil
+    /// (any store instance's write must refresh observers — 07-F13);
+    /// `userInfo["accountId"]` carries the account id.
     public static let didChangeNotification = Notification.Name("SGHiddenChatStoreDidChange")
 
     /// The account this store belongs to (Telegram account id, `Int64`).
@@ -104,6 +121,7 @@ public final class HiddenChatStore {
 
     private let userDefaults: UserDefaults
     private let key: String
+    private let filterKey: String
     private let cryptor: HiddenChatStoreCryptor
     private let queue = DispatchQueue(label: "SGHiddenChatStore.\(UUID().uuidString)", qos: .utility)
 
@@ -118,8 +136,9 @@ public final class HiddenChatStore {
     ///     genuinely unrecoverable without the passcode (see H4 above).
     public init(accountId: Int64, userDefaults: UserDefaults? = nil, cryptor: HiddenChatStoreCryptor = IdentityHiddenChatStoreCryptor()) {
         self.accountId = accountId
-        self.userDefaults = userDefaults ?? UserDefaults(suiteName: sgAppGroupIdentifier()) ?? .standard
+        self.userDefaults = userDefaults ?? sgAppGroupUserDefaults()
         self.key = HiddenChatStore.key(forAccountId: accountId)
+        self.filterKey = HiddenChatStore.filterKey(forAccountId: accountId)
         self.cryptor = cryptor
     }
 
@@ -130,6 +149,65 @@ public final class HiddenChatStore {
         return "sgHiddenChats.\(accountId)"
     }
 
+    /// The filter-readable index key (see header). Readable while locked
+    /// and from extensions; this is THE source for all filtering.
+    public static func filterKey(forAccountId accountId: Int64) -> String {
+        return "sgHiddenChatFilter.\(accountId)"
+    }
+
+    private static func sharedDefaults(_ userDefaults: UserDefaults?) -> UserDefaults {
+        return userDefaults ?? sgAppGroupUserDefaults()
+    }
+
+    /// PUBLIC FILTER API (locked-safe): the hidden peer-id set for
+    /// filtering, without the passcode. Falls back to a cleartext legacy
+    /// reveal blob (pre-passcode / pre-filter-index data) and backfills
+    /// the index. An encrypted blob with no index (build-12 data) cannot
+    /// be recovered while locked; it backfills on first unlocked read.
+    public static func filterPeerIdSet(accountId: Int64, userDefaults: UserDefaults? = nil) -> Set<Int64> {
+        let defaults = sharedDefaults(userDefaults)
+        if let data = defaults.data(forKey: filterKey(forAccountId: accountId)),
+           let ids = try? JSONDecoder().decode([Int64].self, from: data) {
+            return Set(ids)
+        }
+        // Legacy: cleartext JSON or plain array under the reveal key.
+        var legacy: Set<Int64>?
+        if let data = defaults.data(forKey: key(forAccountId: accountId)),
+           let ids = try? JSONDecoder().decode([Int64].self, from: data) {
+            legacy = Set(ids)
+        } else if let array = defaults.array(forKey: key(forAccountId: accountId)) as? [NSNumber] {
+            legacy = Set(array.map { $0.int64Value })
+        }
+        if let legacy {
+            if let encoded = try? JSONEncoder().encode(Array(legacy)) {
+                defaults.set(encoded, forKey: filterKey(forAccountId: accountId))
+            }
+            return legacy
+        }
+        return []
+    }
+
+    /// True when a peer must be filtered out (locked-safe).
+    public static func isHiddenForFiltering(peerIdValue: Int64, accountId: Int64, userDefaults: UserDefaults? = nil) -> Bool {
+        return filterPeerIdSet(accountId: accountId, userDefaults: userDefaults).contains(peerIdValue)
+    }
+
+    /// All account ids that have a hidden list or filter index in the
+    /// shared defaults. Passcode set/change/remove rewrite ALL of these
+    /// (audit 08-F2), not just the current account.
+    public static func allAccountIds(userDefaults: UserDefaults? = nil) -> [Int64] {
+        let defaults = sharedDefaults(userDefaults)
+        var result = Set<Int64>()
+        for key in defaults.dictionaryRepresentation().keys {
+            for prefix in ["sgHiddenChats.", "sgHiddenChatFilter."] where key.hasPrefix(prefix) {
+                if let value = Int64(key.dropFirst(prefix.count)) {
+                    result.insert(value)
+                }
+            }
+        }
+        return Array(result).sorted()
+    }
+
     // MARK: - Reads
 
     /// The hidden peer-id values for this account, sorted for stable display.
@@ -137,20 +215,38 @@ public final class HiddenChatStore {
         return Array(hiddenSet()).sorted()
     }
 
-    /// The hidden peer-id values for this account, as a set (the form the
-    /// filter consumes).
+    /// FILTER set (locked-safe, from the filter index). This is what
+    /// every filter site must use. The passcode-gated reveal list uses
+    /// `hiddenPeerIds()` instead, which stays cryptor-gated.
     public func hiddenPeerIdSet() -> Set<Int64> {
-        return hiddenSet()
+        return HiddenChatStore.filterPeerIdSet(accountId: self.accountId, userDefaults: self.userDefaults)
     }
 
-    /// Number of hidden chats for this account.
+    /// Number of hidden chats for this account (filter index, locked-safe).
     public var count: Int {
-        return hiddenSet().count
+        return hiddenPeerIdSet().count
     }
 
-    /// True when `peerIdValue` (`PeerId.toInt64()`) is hidden for this account.
+    /// True when `peerIdValue` is hidden (filter index; correct while
+    /// the passcode session is locked — audit 08-F11).
     public func isHidden(peerIdValue: Int64) -> Bool {
-        return hiddenSet().contains(peerIdValue)
+        return hiddenPeerIdSet().contains(peerIdValue)
+    }
+
+    /// True when a reveal blob exists but cannot be decrypted/decoded
+    /// with the current cryptor state (locked, or orphaned under an old
+    /// passcode). Passcode rewrites abort on this instead of wiping the
+    /// list by rewriting the empty read (audit 08-F2/F5).
+    public func hasUnreadableStoredList() -> Bool {
+        return queue.sync { () -> Bool in
+            guard let data = self.userDefaults.data(forKey: self.key) else {
+                return false
+            }
+            guard let plain = self.cryptor.decrypt(data) else {
+                return true
+            }
+            return (try? JSONDecoder().decode([Int64].self, from: plain)) == nil
+        }
     }
 
     // MARK: - Writes
@@ -202,6 +298,7 @@ public final class HiddenChatStore {
     public func removeAll() {
         queue.sync {
             self.userDefaults.removeObject(forKey: self.key)
+            self.userDefaults.removeObject(forKey: self.filterKey)
         }
         postChange()
     }
@@ -223,11 +320,22 @@ public final class HiddenChatStore {
                 return []
             }
             if let ids = try? JSONDecoder().decode([Int64].self, from: plain) {
-                return Set(ids)
+                let set = Set(ids)
+                // Backfill/repair the filter index (build-12 migration:
+                // first unlocked read makes filtering work while locked).
+                if let encoded = try? JSONEncoder().encode(Array(set)) {
+                    self.userDefaults.set(encoded, forKey: self.filterKey)
+                }
+                return set
             }
             return []
         }
-        // Legacy format: a plain [Int64] array stored directly.
+        // Legacy format: a plain [Int64] array stored directly. Honoured
+        // only when no passcode protects the list (audit 08-F6): with a
+        // passcode set/locked it must not bypass the cryptor.
+        guard self.cryptor.allowsLegacyCleartext else {
+            return []
+        }
         if let array = self.userDefaults.array(forKey: self.key) as? [Int64] {
             return Set(array)
         }
@@ -244,6 +352,16 @@ public final class HiddenChatStore {
         // untouched and reports false, so callers never believe a hide /
         // unhide took effect when it did not.
         let changed = queue.sync { () -> Bool in
+            // Never mutate from an unreadable blob: readLocked() would
+            // return [] and the write would silently unhide everything
+            // else (audit 08-F2). Locked writes are refused below anyway;
+            // this also covers an orphaned/corrupt blob while unlocked.
+            if let data = self.userDefaults.data(forKey: self.key) {
+                guard let plain = self.cryptor.decrypt(data),
+                      (try? JSONDecoder().decode([Int64].self, from: plain)) != nil else {
+                    return false
+                }
+            }
             var set = self.readLocked()
             guard mutate(&set) else {
                 return false
@@ -270,13 +388,16 @@ public final class HiddenChatStore {
         guard let stored = self.cryptor.encrypt(encoded) else {
             return false
         }
+        // Reveal blob + filter index together: filtering must never lag
+        // a hide/unhide, and must keep working after re-lock.
         self.userDefaults.set(stored, forKey: self.key)
+        self.userDefaults.set(encoded, forKey: self.filterKey)
         return true
     }
 
     private func postChange() {
         DispatchQueue.main.async {
-            NotificationCenter.default.post(name: HiddenChatStore.didChangeNotification, object: self)
+            NotificationCenter.default.post(name: HiddenChatStore.didChangeNotification, object: nil, userInfo: ["accountId": self.accountId])
         }
     }
 }
@@ -292,6 +413,13 @@ public final class HiddenChatStore {
 public protocol HiddenChatStoreCryptor {
     func encrypt(_ data: Data) -> Data?
     func decrypt(_ data: Data) -> Data?
+    /// False when a passcode protects the list: legacy cleartext arrays
+    /// are then refused on read (audit 08-F6).
+    var allowsLegacyCleartext: Bool { get }
+}
+
+extension HiddenChatStoreCryptor {
+    public var allowsLegacyCleartext: Bool { return true }
 }
 
 /// The default cryptor: no transformation. The hidden set is stored in

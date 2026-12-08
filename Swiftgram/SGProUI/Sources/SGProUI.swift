@@ -20,7 +20,6 @@ import SGLogging
 private enum SGProControllerSection: Int32, SGItemListSection {
     case base
     case appearance
-    case notifications
     case footer
 }
 
@@ -35,16 +34,14 @@ private enum SGProToggles: String {
     case inputToolbar
 }
 
-private enum SGProOneFromManySetting: String {
-    case pinnedMessageNotifications
-    case mentionsAndRepliesNotifications
-}
-
 private enum SGProAction {
     case resetIAP
 }
 
-private typealias SGProControllerEntry = SGItemListUIEntry<SGProControllerSection, SGProToggles, AnyHashable, SGProOneFromManySetting, SGProDisclosureLink, SGProAction>
+// MARK: Swiftgram — notifications are permanently disabled, so this screen
+// has no notification selectors at all (audit D10-03 B2); the one-from-many
+// generic is AnyHashable because no selector rows remain.
+private typealias SGProControllerEntry = SGItemListUIEntry<SGProControllerSection, SGProToggles, AnyHashable, AnyHashable, SGProDisclosureLink, SGProAction>
 
 private func SGProControllerEntries(presentationData: PresentationData) -> [SGProControllerEntry] {
     var entries: [SGProControllerEntry] = []
@@ -56,9 +53,6 @@ private func SGProControllerEntries(presentationData: PresentationData) -> [SGPr
     entries.append(.disclosure(id: id.count, section: .base, link: .messageFilter, text: "MessageFilter.Title".i18n(lang)))
     entries.append(.toggle(id: id.count, section: .base, settingName: .inputToolbar, value: SGSimpleSettings.shared.inputToolbar, text: "InputToolbar.Title".i18n(lang), enabled: true))
     
-    entries.append(.header(id: id.count, section: .notifications, text: presentationData.strings.Notifications_Title.uppercased(), badge: nil))
-    entries.append(.oneFromManySelector(id: id.count, section: .notifications, settingName: .pinnedMessageNotifications, text: "Notifications.PinnedMessages.Title".i18n(lang), value: "Notifications.PinnedMessages.value.\(SGSimpleSettings.shared.pinnedMessageNotifications)".i18n(lang), enabled: true))
-    entries.append(.oneFromManySelector(id: id.count, section: .notifications, settingName: .mentionsAndRepliesNotifications, text: "Notifications.MentionsAndReplies.Title".i18n(lang), value: "Notifications.MentionsAndReplies.value.\(SGSimpleSettings.shared.mentionsAndRepliesNotifications)".i18n(lang), enabled: true))
     entries.append(.header(id: id.count, section: .appearance, text: presentationData.strings.Appearance_Title.uppercased(), badge: nil))
     entries.append(.disclosure(id: id.count, section: .appearance, link: .appIcons, text: presentationData.strings.Appearance_AppIcon))
     entries.append(.disclosure(id: id.count, section: .appearance, link: .appBages, text: "AppBadge.Title".i18n(lang)))
@@ -78,48 +72,16 @@ public func okUndoController(_ text: String, _ presentationData: PresentationDat
 public func sgProController(context: AccountContext) -> ViewController {
     var presentControllerImpl: ((ViewController, ViewControllerPresentationArguments?) -> Void)?
     var pushControllerImpl: ((ViewController) -> Void)?
-    var presentOneFromManyImpl: ((SGProOneFromManySetting, [SGOneFromManyOption]) -> Void)?
 
     let simplePromise = ValuePromise(true, ignoreRepeated: false)
     
-    let arguments = SGItemListArguments<SGProToggles, AnyHashable, SGProOneFromManySetting, SGProDisclosureLink, SGProAction>(context: context, setBoolValue: { toggleName, value in
+    let arguments = SGItemListArguments<SGProToggles, AnyHashable, AnyHashable, SGProDisclosureLink, SGProAction>(context: context, setBoolValue: { toggleName, value in
         switch toggleName {
             case .inputToolbar:
                 SGSimpleSettings.shared.inputToolbar = value
         }
-    }, setOneFromManyValue: { setting in
-        let presentationData = context.sharedContext.currentPresentationData.with { $0 }
-        let lang = presentationData.strings.baseLanguageCode
-        var options: [SGOneFromManyOption] = []
-        
-        switch (setting) {
-            case .pinnedMessageNotifications:
-                let setAction: (String) -> Void = { value in
-                    SGSimpleSettings.shared.pinnedMessageNotifications = value
-                    SGSimpleSettings.shared.synchronizeShared()
-                    simplePromise.set(true)
-                }
-
-                for value in SGSimpleSettings.PinnedMessageNotificationsSettings.allCases {
-                    options.append(SGOneFromManyOption(title: "Notifications.PinnedMessages.value.\(value.rawValue)".i18n(lang), isSelected: SGSimpleSettings.shared.pinnedMessageNotifications == value.rawValue, action: {
-                        setAction(value.rawValue)
-                    }))
-                }
-            case .mentionsAndRepliesNotifications:
-                let setAction: (String) -> Void = { value in
-                    SGSimpleSettings.shared.mentionsAndRepliesNotifications = value
-                    SGSimpleSettings.shared.synchronizeShared()
-                    simplePromise.set(true)
-                }
-
-                for value in SGSimpleSettings.MentionsAndRepliesNotificationsSettings.allCases {
-                    options.append(SGOneFromManyOption(title: "Notifications.MentionsAndReplies.value.\(value.rawValue)".i18n(lang), isSelected: SGSimpleSettings.shared.mentionsAndRepliesNotifications == value.rawValue, action: {
-                        setAction(value.rawValue)
-                    }))
-                }
-        }
-        
-        presentOneFromManyImpl?(setting, options)
+    }, setOneFromManyValue: { _ in
+        // No one-from-many rows remain on this screen (see B2 note above).
     }, openDisclosureLink: { link in
         let presentationData = context.sharedContext.currentPresentationData.with { $0 }
         switch (link) {
@@ -167,12 +129,6 @@ public func sgProController(context: AccountContext) -> ViewController {
     }
     
     let controller = ItemListController(context: context, state: signal)
-    presentOneFromManyImpl = { [weak controller] setting, options in
-        guard let controller else {
-            return
-        }
-        sgPresentOneFromManySelector(controller: controller, setting: setting, presentationData: context.sharedContext.currentPresentationData.with { $0 }, options: options)
-    }
     presentControllerImpl = { [weak controller] c, a in
         controller?.present(c, in: .window(.root), with: a)
     }

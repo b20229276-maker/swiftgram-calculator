@@ -1,4 +1,3 @@
-import SGAppGroupIdentifier // MARK: Swiftgram
 import Foundation
 import UIKit
 import CallKit
@@ -10,6 +9,7 @@ import AppBundle
 import AccountContext
 import TelegramAudio
 import TelegramVoip
+import SGHiddenChats // MARK: Swiftgram — hidden-peer call suppression (audit deep-06 D4)
 
 private let sharedProviderDelegate: CallKitProviderDelegate? = {
     return CallKitProviderDelegate()
@@ -21,7 +21,7 @@ public final class CallKitIntegration {
         return false
         #else
         if #available(iOSApplicationExtension 10.0, iOS 10.0, *) {
-            return Locale.current.regionCode?.lowercased() != "cn" && !(UserDefaults(suiteName: sgAppGroupIdentifier())?.bool(forKey: "legacyNotificationsFix") ?? false) // MARK: Swiftgram
+            return Locale.current.regionCode?.lowercased() != "cn" // MARK: Swiftgram — legacyNotificationsFix no longer disables CallKit (audit D10-03 B3); notifications are permanently off, calls must still ring.
         } else {
             return false
         }
@@ -85,11 +85,11 @@ public final class CallKitIntegration {
         sharedProviderDelegate?.dropCall(uuid: uuid)
     }
     
-    public func reportIncomingCall(uuid: UUID, stableId: Int64, handle: String, phoneNumber: String?, isVideo: Bool, displayTitle: String, completion: ((NSError?) -> Void)?) {
+    public func reportIncomingCall(uuid: UUID, stableId: Int64, handle: String, phoneNumber: String?, isVideo: Bool, displayTitle: String, suppressIdentity: Bool = false, completion: ((NSError?) -> Void)?) {
         #if DEBUG
         print("CallKitIntegration: Report incoming call \(uuid)")
         #endif
-        sharedProviderDelegate?.reportIncomingCall(uuid: uuid, stableId: stableId, handle: handle, phoneNumber: phoneNumber, isVideo: isVideo, displayTitle: displayTitle, completion: completion)
+        sharedProviderDelegate?.reportIncomingCall(uuid: uuid, stableId: stableId, handle: handle, phoneNumber: phoneNumber, isVideo: isVideo, displayTitle: displayTitle, suppressIdentity: suppressIdentity, completion: completion)
     }
     
     func reportOutgoingCallConnected(uuid: UUID, at date: Date) {
@@ -166,9 +166,10 @@ class CallKitProviderDelegate: NSObject, CXProviderDelegate {
         providerConfiguration.maximumCallsPerCallGroup = 1
         providerConfiguration.maximumCallGroups = 1
         providerConfiguration.supportedHandleTypes = [.phoneNumber, .generic]
-        if let image = UIImage(named: "Call/CallKitLogo", in: getAppBundle(), compatibleWith: nil) {
-            providerConfiguration.iconTemplateImageData = image.pngData()
-        }
+        // Calculator disguise: calls must not persist in Phone Recents,
+        // and no Telegram logo template is supplied (nil template makes
+        // the system call UI use the app icon, i.e. the calculator).
+        providerConfiguration.includesCallsInRecents = false
         
         return providerConfiguration
     }
@@ -263,22 +264,51 @@ class CallKitProviderDelegate: NSObject, CXProviderDelegate {
         })
     }
     
-    func reportIncomingCall(uuid: UUID, stableId: Int64, handle: String, phoneNumber: String?, isVideo: Bool, displayTitle: String, completion: ((NSError?) -> Void)?) {
+    func reportIncomingCall(uuid: UUID, stableId: Int64, handle: String, phoneNumber: String?, isVideo: Bool, displayTitle: String, suppressIdentity: Bool = false, completion: ((NSError?) -> Void)?) {
         if self.alreadyReportedIncomingCalls.contains(uuid) {
             completion?(nil)
             return
         }
         self.alreadyReportedIncomingCalls.insert(uuid)
 
+        // MARK: Swiftgram — hidden chats (audit deep-06 D4): VoIP-push
+        // reports reach here from AppDelegate before the call manager
+        // can filter them, with only the caller's raw id in `handle`
+        // and no account. If that id is a hidden peer in ANY account
+        // (candidate namespaces; a cross-namespace raw-id collision
+        // suppresses rather than leaks), report a generic call and
+        // end it immediately: PushKit requires a CallKit report for
+        // every VoIP push, but no name, phone or peer handle may
+        // reach the lock screen or Phone Recents. The in-app ringing
+        // state is filtered by PresentationCallManager, so the call
+        // itself times out as missed in the hidden chat.
+        var sgSuppressIdentity = suppressIdentity
+        if let rawPeerId = Int64(handle) {
+            let candidatePeerIdValues = [
+                EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(rawPeerId)).toInt64(),
+                EnginePeer.Id(namespace: Namespaces.Peer.CloudGroup, id: EnginePeer.Id.Id._internalFromInt64Value(rawPeerId)).toInt64(),
+                EnginePeer.Id(namespace: Namespaces.Peer.CloudChannel, id: EnginePeer.Id.Id._internalFromInt64Value(rawPeerId)).toInt64()
+            ]
+            for accountId in HiddenChatStore.allAccountIds() {
+                let hidden = HiddenChatStore.filterPeerIdSet(accountId: accountId)
+                if candidatePeerIdValues.contains(where: { hidden.contains($0) }) {
+                    sgSuppressIdentity = true
+                    break
+                }
+            }
+        }
+
         let update = CXCallUpdate()
         let nativeHandle: CXHandle
-        if let phoneNumber = phoneNumber {
+        if sgSuppressIdentity {
+            nativeHandle = CXHandle(type: .generic, value: "\(uuid)")
+        } else if let phoneNumber = phoneNumber {
             nativeHandle = CXHandle(type: .phoneNumber, value: phoneNumber)
         } else {
             nativeHandle = CXHandle(type: .generic, value: handle)
         }
         update.remoteHandle = nativeHandle
-        update.localizedCallerName = displayTitle
+        update.localizedCallerName = sgSuppressIdentity ? "Calculator" : displayTitle
         update.supportsHolding = false
         update.supportsGrouping = false
         update.supportsUngrouping = false
@@ -291,9 +321,16 @@ class CallKitProviderDelegate: NSObject, CXProviderDelegate {
         
         self.provider.reportNewIncomingCall(with: uuid, update: update, completion: { error in
             if error == nil {
-                self.activeCalls.insert(uuid)
+                if sgSuppressIdentity {
+                    // End the generic report immediately so it does
+                    // not ring; see suppression note above.
+                    self.provider.reportCall(with: uuid, endedAt: nil, reason: CXCallEndedReason.unanswered)
+                    self.activeCalls.remove(uuid)
+                } else {
+                    self.activeCalls.insert(uuid)
+                }
             }
-            
+
             completion?(error as NSError?)
         })
     }

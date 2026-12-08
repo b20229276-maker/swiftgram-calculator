@@ -1,3 +1,4 @@
+import SGHiddenChats // MARK: Swiftgram — per-chat lock gate (H7)
 import SGSimpleSettings // MARK: Swiftgram
 import Foundation
 import UIKit
@@ -231,17 +232,41 @@ public final class ChatListSearchContainerNode: SearchDisplayControllerContentNo
         
         self.addSubnode(self.paneContainerNode)
                 
+        // Audit 19-H7: search-open (peer and message results) goes
+        // through the per-chat lock gate; fail closed with no presenter.
         let interaction = ChatListSearchInteraction(openPeer: { peer, chatPeer, threadId, value in
-            originalOpenPeer(peer, chatPeer, threadId, value)
-            if peer.id.namespace != Namespaces.Peer.SecretChat {
-                context.engine.accountData.addAppLogEvent(type: "search_global_open_peer")
+            let proceed = {
+                originalOpenPeer(peer, chatPeer, threadId, value)
+                if peer.id.namespace != Namespaces.Peer.SecretChat {
+                    context.engine.accountData.addAppLogEvent(type: "search_global_open_peer")
+                }
+            }
+            if HiddenChatLockManager.shared.isLocked(peerIdValue: peer.id.toInt64(), accountId: context.account.id.int64),
+               !HiddenChatLockManager.shared.isUnlockedInSession(peerIdValue: peer.id.toInt64(), accountId: context.account.id.int64) {
+                guard let presenter = parentController() else {
+                    return
+                }
+                HiddenChatLockGate.gateOpen(peerIdValue: peer.id.toInt64(), accountId: context.account.id.int64, presenter: presenter, proceed: proceed)
+            } else {
+                proceed()
             }
         }, openDisabledPeer: { peer, threadId, reason in
             openDisabledPeer(peer, threadId, reason)
         }, openMessage: { peer, threadId, messageId, deactivateOnAction in
-            originalOpenMessage(peer, threadId, messageId, deactivateOnAction)
-            if peer.id.namespace != Namespaces.Peer.SecretChat {
-                context.engine.accountData.addAppLogEvent(type: "search_global_open_message", data: .dictionary(["msg_id": .number(Double(messageId.id))]))
+            let proceed = {
+                originalOpenMessage(peer, threadId, messageId, deactivateOnAction)
+                if peer.id.namespace != Namespaces.Peer.SecretChat {
+                    context.engine.accountData.addAppLogEvent(type: "search_global_open_message", data: .dictionary(["msg_id": .number(Double(messageId.id))]))
+                }
+            }
+            if HiddenChatLockManager.shared.isLocked(peerIdValue: peer.id.toInt64(), accountId: context.account.id.int64),
+               !HiddenChatLockManager.shared.isUnlockedInSession(peerIdValue: peer.id.toInt64(), accountId: context.account.id.int64) {
+                guard let presenter = parentController() else {
+                    return
+                }
+                HiddenChatLockGate.gateOpen(peerIdValue: peer.id.toInt64(), accountId: context.account.id.int64, presenter: presenter, proceed: proceed)
+            } else {
+                proceed()
             }
         }, openUrl: { [weak self] url in
             let _ = context.sharedContext.openUserGeneratedUrl(context: context, peerId: nil, url: url, webpage: nil, concealed: false, forceConcealed: false, skipUrlAuth: false, skipConcealedAlert: false, forceDark: false, present: { c in
@@ -453,7 +478,9 @@ public final class ChatListSearchContainerNode: SearchDisplayControllerContentNo
                 if let query = query {
                     return context.account.postbox.searchPeers(query: query.lowercased())
                     |> map { local -> [EnginePeer] in
-                        return Array(local.compactMap { $0.peer }.prefix(10).map(EnginePeer.init))
+                        // Audit 07-F5: suggested-peer chips exclude hidden.
+                        let hidden = HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)
+                        return Array(local.compactMap { $0.peer }.filter { !hidden.contains($0.id.toInt64()) }.prefix(10).map(EnginePeer.init))
                     }
                 } else {
                     return .single([])

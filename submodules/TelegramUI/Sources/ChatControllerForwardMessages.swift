@@ -96,7 +96,9 @@ extension ChatControllerImpl {
                 // Rich-text sender names need Premium. Show the stock
                 // Premium paywall (same overlay shape as the
                 // `.premiumRequired` branch in `forwardMessages(messages:)`)
-                // and offer a plain forward — never a name-hidden one.
+                // and stop (deep-04 M7): never also open the forward sheet
+                // — that presented both at once and forwarded with names
+                // shown, which the user never chose.
                 let presentationData = self.context.sharedContext.currentPresentationData.with { $0 }
                 let premiumConfiguration = PremiumConfiguration.with(appConfiguration: self.context.currentAppConfiguration.with { $0 })
                 let hasAction = !premiumConfiguration.isPremiumDisabled
@@ -111,7 +113,6 @@ extension ChatControllerImpl {
                     }
                     return false
                 }), in: .current)
-                self.forwardMessages(messageIds: messageIds)
             }
         })
     }
@@ -184,7 +185,7 @@ extension ChatControllerImpl {
                     return message.withUpdatedAttributes { attributes in
                         var attributes = attributes
                         attributes.removeAll(where: { $0 is OutgoingScheduleInfoMessageAttribute })
-                        attributes.append(OutgoingScheduleInfoMessageAttribute(scheduleTime: Int32(Date().timeIntervalSince1970) + 10 * 24 * 60 * 60, repeatPeriod: nil))
+                        attributes.append(OutgoingScheduleInfoMessageAttribute(scheduleTime: Int32(clamping: Int64(Date().timeIntervalSince1970) + 10 * 24 * 60 * 60), repeatPeriod: nil))
                         return attributes
                     }
                 }
@@ -383,7 +384,7 @@ extension ChatControllerImpl {
                                             return message.withUpdatedAttributes { attributes in
                                                 var attributes = attributes
                                                 attributes.removeAll(where: { $0 is OutgoingScheduleInfoMessageAttribute })
-                                                attributes.append(OutgoingScheduleInfoMessageAttribute(scheduleTime: Int32(Date().timeIntervalSince1970) + 10 * 24 * 60 * 60, repeatPeriod: nil))
+                                                attributes.append(OutgoingScheduleInfoMessageAttribute(scheduleTime: Int32(clamping: Int64(Date().timeIntervalSince1970) + 10 * 24 * 60 * 60), repeatPeriod: nil))
                                                 return attributes
                                             }
                                         }

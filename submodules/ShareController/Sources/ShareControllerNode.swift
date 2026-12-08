@@ -1,4 +1,5 @@
 import Foundation
+import SGHiddenChats // MARK: Swiftgram — hidden chats (D5/D14): share recent rows + topics
 import UIKit
 import Display
 import AsyncDisplayKit
@@ -841,7 +842,7 @@ final class ShareControllerNode: ViewControllerTracingNode, ASScrollViewDelegate
         
         var didPresent = false
         var presentImpl: (() -> Void)?
-        let threads = threadList(accountPeerId: context.accountPeerId, postbox: context.stateManager.postbox, peerId: mainPeer.id, isMonoforum: isMonoforum)
+        let threads = threadList(accountId: context.accountId.int64, accountPeerId: context.accountPeerId, postbox: context.stateManager.postbox, peerId: mainPeer.id, isMonoforum: isMonoforum)
         |> deliverOnMainQueue
         |> beforeNext { _ in
             if !didPresent {
@@ -1731,7 +1732,12 @@ final class ShareControllerNode: ViewControllerTracingNode, ASScrollViewDelegate
             let _ = (signal
             |> deliverOnMainQueue).startStandalone(next: { peers, peerRequiresPremiumForMessaging in
                 if let strongSelf = self {
-                    let recentPeers: [(peer: EngineRenderedPeer, requiresPremiumForMessaging: Bool)] = peers.filter({ $0.peer.peerId.namespace != Namespaces.Peer.SecretChat }).map({
+                    // D5: _internal_recentlySearchedPeers bypasses the
+                    // filtered engine signal; apply the share-sheet rule
+                    // (H5 opt-in) to these recent rows.
+                    let hiddenAccountId = context.accountId.int64
+                    let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: hiddenAccountId)
+                    let recentPeers: [(peer: EngineRenderedPeer, requiresPremiumForMessaging: Bool)] = peers.filter({ $0.peer.peerId.namespace != Namespaces.Peer.SecretChat && HiddenChatFilter.isDialogVisible(peerIdValue: $0.peer.peerId.toInt64(), hidden: hiddenPeerIds, context: .shareSheet, accountId: hiddenAccountId) }).map({
                         (EngineRenderedPeer($0.peer), peerRequiresPremiumForMessaging[$0.peer.peerId] ?? false)
                     })
                     
@@ -2020,13 +2026,21 @@ private final class ShareContextReferenceContentSource: ContextReferenceContentS
     }
 }
 
-private func threadList(accountPeerId: EnginePeer.Id, postbox: Postbox, peerId: EnginePeer.Id, isMonoforum: Bool) -> Signal<EngineChatList, NoError> {
+private func threadList(accountId: Int64, accountPeerId: EnginePeer.Id, postbox: Postbox, peerId: EnginePeer.Id, isMonoforum: Bool) -> Signal<EngineChatList, NoError> {
+    // D14: if the forum/monoforum peer itself is hidden, its topic list
+    // is empty while locked (full only in the unlocked hidden session);
+    // monoforum source peers that are hidden are dropped below. The
+    // share-sheet H5 opt-in does not apply to topic/source identity.
+    let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: accountId)
+    if hiddenPeerIds.contains(peerId.toInt64()) && !HiddenChatPasscodeManager.shared.isSessionUnlocked {
+        return .single(EngineChatList(items: [], groupItems: [], additionalItems: [], hasEarlier: false, hasLater: false, isLoading: false))
+    }
     if isMonoforum {
         let viewKey: PostboxViewKey = .savedMessagesIndex(peerId: peerId)
         let interfaceStateKey: PostboxViewKey = .chatInterfaceState(peerId: peerId)
-        
-        return postbox.combinedView(keys: [viewKey, interfaceStateKey])
-        |> map { views -> EngineChatList in
+
+        return combineLatest(postbox.combinedView(keys: [viewKey, interfaceStateKey]), sgHiddenChatsDidChangeSignal())
+        |> map { views, _ -> EngineChatList in
             guard let view = views.views[viewKey] as? MessageHistorySavedMessagesIndexView else {
                 preconditionFailure()
             }
@@ -2042,13 +2056,17 @@ private func threadList(accountPeerId: EnginePeer.Id, postbox: Postbox, peerId: 
                 }
             }
              
+            let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: accountId)
             var items: [EngineChatList.Item] = []
             for item in view.items {
                 guard let sourcePeer = item.peer else {
                     continue
                 }
-                
+
                 let sourceId = PeerId(item.id)
+                if hiddenPeerIds.contains(sourceId.toInt64()) {
+                    continue
+                }
                 
                 var messages: [EngineMessage] = []
                 if let topMessage = item.topMessage {
@@ -2112,7 +2130,10 @@ private func threadList(accountPeerId: EnginePeer.Id, postbox: Postbox, peerId: 
             )
         )
 
-        return postbox.combinedView(keys: [viewKey])
+        return combineLatest(postbox.combinedView(keys: [viewKey]), sgHiddenChatsDidChangeSignal())
+        |> map { view, _ in
+            return view
+        }
         |> mapToSignal { view -> Signal<CombinedView, NoError> in
             return postbox.transaction { transaction -> CombinedView in
                 if let peer = transaction.getPeer(accountPeerId) {

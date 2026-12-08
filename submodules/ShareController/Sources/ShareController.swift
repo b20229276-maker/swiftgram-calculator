@@ -1227,9 +1227,9 @@ public final class ShareController: ViewController {
                 // HiddenChatDialogRepresentable, so the H5 rule is applied
                 // per row via isDialogVisible. The store is the *current*
                 // account's (currentContext), not the default account's.
-                let hiddenStore = HiddenChatStore(accountId: strongSelf.currentContext.accountId.int64)
-                let hidden = hiddenStore.hiddenPeerIdSet()
-                let visiblePeers = next.0.filter { HiddenChatFilter.isDialogVisible(peerIdValue: $0.peer.peerId.toInt64(), hidden: hidden, context: .shareSheet, accountId: hiddenStore.accountId) }
+                let hiddenAccountId = strongSelf.currentContext.accountId.int64
+                let hidden = HiddenChatStore.filterPeerIdSet(accountId: hiddenAccountId)
+                let visiblePeers = next.0.filter { HiddenChatFilter.isDialogVisible(peerIdValue: $0.peer.peerId.toInt64(), hidden: hidden, context: .shareSheet, accountId: hiddenAccountId) }
                 strongSelf.controllerNode.updatePeers(context: strongSelf.currentContext, switchableAccounts: strongSelf.switchableAccounts, peers: visiblePeers, accountPeer: next.1, defaultAction: strongSelf.defaultAction)
             }
         }))
@@ -2574,9 +2574,9 @@ public final class ShareController: ViewController {
                 // which rebuilds the peers for the newly selected account,
                 // so the filter must use the (already switched)
                 // currentContext's store here too.
-                let hiddenStore = HiddenChatStore(accountId: strongSelf.currentContext.accountId.int64)
-                let hidden = hiddenStore.hiddenPeerIdSet()
-                let visiblePeers = next.0.filter { HiddenChatFilter.isDialogVisible(peerIdValue: $0.peer.peerId.toInt64(), hidden: hidden, context: .shareSheet, accountId: hiddenStore.accountId) }
+                let hiddenAccountId = strongSelf.currentContext.accountId.int64
+                let hidden = HiddenChatStore.filterPeerIdSet(accountId: hiddenAccountId)
+                let visiblePeers = next.0.filter { HiddenChatFilter.isDialogVisible(peerIdValue: $0.peer.peerId.toInt64(), hidden: hidden, context: .shareSheet, accountId: hiddenAccountId) }
                 strongSelf.controllerNode.updatePeers(context: strongSelf.currentContext, switchableAccounts: strongSelf.switchableAccounts, peers: visiblePeers, accountPeer: next.1, defaultAction: strongSelf.defaultAction)
                 
                 if animateIn && !animatedIn {

@@ -11,6 +11,7 @@ swift_library(
     ],
     deps = [
         "//Swiftgram/SGSimpleSettings:SGSimpleSettings", # MARK: Swiftgram
+        "//Swiftgram/SGHiddenChats:SGHiddenChats", # MARK: Swiftgram — hidden chats (07-F6)
         "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
         "//submodules/AsyncDisplayKit:AsyncDisplayKit",
         "//submodules/Display:Display",

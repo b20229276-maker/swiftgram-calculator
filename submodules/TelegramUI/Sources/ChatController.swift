@@ -1,6 +1,7 @@
 import SGSimpleSettings
 import SGProForward // MARK: Swiftgram — toast/banner presenter (W15)
 import SGGhostTyping // MARK: Swiftgram — Ghost Mode hide-typing (G4)
+import SGGhostRead // MARK: Swiftgram — Ghost Mode secretly-read (D9-01 screenshot gate)
 import Foundation
 import UIKit
 import Postbox
@@ -8037,7 +8038,13 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                     // visible in the foreground, so a recording started behind a covering screen or while
                     // backgrounded is still reported once the chat comes into view.
                     if let strongSelf = self, strongSelf.isApplicationInForegroundValue, strongSelf.traceVisibility() {
-                        let _ = strongSelf.context.engine.messages.addSecretChatMessageScreenshot(peerId: peerId).startStandalone()
+                        // D9-01: while secretly-read is on, a screenshot/screen-record
+                        // service message is direct proof of viewing — suppress it.
+                        // Still return true so the capture event is consumed and is
+                        // not reported later if ghost is turned off mid-recording.
+                        if GhostReadGate.shouldSendMessageContentsRead() {
+                            let _ = strongSelf.context.engine.messages.addSecretChatMessageScreenshot(peerId: peerId).startStandalone()
+                        }
                         return true
                     } else {
                         return false

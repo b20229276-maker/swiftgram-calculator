@@ -23,7 +23,6 @@ import FLEX
 
 private enum SGDebugControllerSection: Int32, SGItemListSection {
     case base
-    case notifications
 }
 
 private enum SGDebugDisclosureLink: String {
@@ -44,19 +43,16 @@ private enum SGDebugActions: String {
 
 private enum SGDebugToggles: String {
     case forceImmediateShareSheet
-    case legacyNotificationsFix
     case inputToolbar
     case translatorLogs
     case bubbleMode
 }
 
 
-private enum SGDebugOneFromManySetting: String {
-    case pinnedMessageNotifications
-    case mentionsAndRepliesNotifications
-}
-
-private typealias SGDebugControllerEntry = SGItemListUIEntry<SGDebugControllerSection, SGDebugToggles, AnyHashable, SGDebugOneFromManySetting, SGDebugDisclosureLink, SGDebugActions>
+// MARK: Swiftgram — no notification toggles/selectors anywhere, debug
+// screen included (audit D10-03 B3): legacyNotificationsFix used to be
+// reachable here in release and disabled CallKit.
+private typealias SGDebugControllerEntry = SGItemListUIEntry<SGDebugControllerSection, SGDebugToggles, AnyHashable, AnyHashable, SGDebugDisclosureLink, SGDebugActions>
 
 private func SGDebugControllerEntries(presentationData: PresentationData, themeSettings: PresentationThemeSettings) -> [SGDebugControllerEntry] {
     var entries: [SGDebugControllerEntry] = []
@@ -79,7 +75,6 @@ private func SGDebugControllerEntries(presentationData: PresentationData, themeS
     #endif
     entries.append(.action(id: id.count, section: .base, actionType: .resetIAP, text: "Reset Pro", kind: .destructive))
 
-    entries.append(.toggle(id: id.count, section: .notifications, settingName: .legacyNotificationsFix, value: SGSimpleSettings.shared.legacyNotificationsFix, text: "[OLD] Fix empty notifications", enabled: true))
     return entries
 }
 private func okUndoController(_ text: String, _ presentationData: PresentationData) -> UndoOverlayController {
@@ -91,13 +86,10 @@ public func sgDebugController(context: AccountContext) -> ViewController {
     var presentControllerImpl: ((ViewController, ViewControllerPresentationArguments?) -> Void)?
     var pushControllerImpl: ((ViewController) -> Void)?
 
-    let arguments = SGItemListArguments<SGDebugToggles, AnyHashable, SGDebugOneFromManySetting, SGDebugDisclosureLink, SGDebugActions>(context: context, setBoolValue: { toggleName, value in
+    let arguments = SGItemListArguments<SGDebugToggles, AnyHashable, AnyHashable, SGDebugDisclosureLink, SGDebugActions>(context: context, setBoolValue: { toggleName, value in
         switch toggleName {
             case .forceImmediateShareSheet:
                 SGSimpleSettings.shared.forceSystemSharing = value
-            case .legacyNotificationsFix:
-                SGSimpleSettings.shared.legacyNotificationsFix = value
-                SGSimpleSettings.shared.synchronizeShared()
             case .inputToolbar:
                 SGSimpleSettings.shared.inputToolbar = value
             case .bubbleMode:
@@ -113,21 +105,8 @@ public func sgDebugController(context: AccountContext) -> ViewController {
                     presentControllerImpl?(okUndoController("Logging enabled for 24 hours", presentationData), nil)
                 }
         }
-    }, setOneFromManyValue: { setting in
-        let presentationData = context.sharedContext.currentPresentationData.with { $0 }
-        let actionSheet = ActionSheetController(presentationData: presentationData)
-        let items: [ActionSheetItem] = []
-//        var items: [ActionSheetItem] = []
-        
-//        switch (setting) {
-//        }
-        
-        actionSheet.setItemGroups([ActionSheetItemGroup(items: items), ActionSheetItemGroup(items: [
-            ActionSheetButtonItem(title: presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                actionSheet?.dismissAnimated()
-            })
-        ])])
-        presentControllerImpl?(actionSheet, ViewControllerPresentationArguments(presentationAnimation: .modalSheet))
+    }, setOneFromManyValue: { _ in
+        // No one-from-many rows remain on this screen (see B3 note above).
     }, openDisclosureLink: { _ in
     }, action: { actionType in
         let presentationData = context.sharedContext.currentPresentationData.with { $0 }

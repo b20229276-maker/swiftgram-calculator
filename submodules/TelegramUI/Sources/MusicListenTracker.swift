@@ -1,3 +1,4 @@
+import SGGhostRead // MARK: Swiftgram — Ghost Mode secretly-read (D9-11 music-listen report)
 import Foundation
 import SwiftSignalKit
 import TelegramCore
@@ -172,7 +173,9 @@ final class MusicListenTracker {
         let duration = self.accumulatedDuration
         let trackDuration = self.trackDuration
 
-        if duration >= 3.0 && trackDuration > 0 {
+        // D9-11: while secretly-read is on, do not report listening
+        // duration (reportMusicListen); the session is still reset below.
+        if duration >= 3.0 && trackDuration > 0 && GhostReadGate.shouldSendMessageContentsRead() {
             let reportedDuration = Int(duration)
             self.reportDisposable.set(
                 self.engine.messages.reportMusicListened(file: fileReference, duration: reportedDuration).startStrict()

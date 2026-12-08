@@ -63,4 +63,31 @@ public enum PatternLockStrings {
     /// Offered on the pattern unlock screen when a PIN is also enrolled, so
     /// the user can switch to the stock passcode entry. New copy.
     public static let usePinInstead = "Use PIN instead"
+
+    /// Shown when the stored pattern record cannot be used (corrupt or
+    /// Keychain failure) instead of misleadingly reporting a wrong
+    /// pattern (audit C3). New copy. The PIN remains the recovery path,
+    /// and the pattern can then be reset/removed in settings after PIN
+    /// authentication.
+    /// Title of the verify/unlock screen (audit L3: it previously read
+    /// "Choose pattern" even when unlocking). New copy.
+    public static let patternLockTitle = "Pattern Lock"
+
+    /// Subtitle of the verify/unlock screen. New copy.
+    public static let drawPattern = "Draw your pattern"
+
+    public static let patternUnavailable = "Pattern unavailable. Use your PIN, then reset it in settings"
+
+    /// Confirmation for the PIN-authenticated pattern removal in
+    /// settings (audit C2): removal no longer requires remembering the
+    /// current pattern. New copy.
+    public static let removePatternConfirmation = "The pattern will be removed. You will unlock with your PIN code only."
+
+    /// Destructive button title for pattern removal. New copy.
+    public static let removePattern = "Remove Pattern"
+
+    /// Appended to the turn-passcode-off confirmation when a pattern is
+    /// enrolled, because turning the PIN off also removes the pattern
+    /// (audit H3). New copy.
+    public static let turnOffAlsoRemovesPattern = "Your pattern lock will also be removed."
 }

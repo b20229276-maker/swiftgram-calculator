@@ -378,6 +378,17 @@ API_AVAILABLE(ios(10))
     // still needs a salt) would each generate different random material and the last
     // writer would win, leaving the other's freshly keyed database unreadable. Serialize
     // the read-generate-write sequence with an advisory lock held across the whole step.
+    // Calculator build (deep-03 C2): rootPath may not exist yet on a fresh
+    // install -- performAppGroupUpgrades creates it asynchronously, and if
+    // this runs first the lock open fails (ENOENT, silently unlocked) and
+    // the .tempkey write below fails with it, leaving an ephemeral key
+    // that encrypts this launch's databases and is gone next launch
+    // (session wiped). Create the directory synchronously, before the
+    // lock file, so the key can always be persisted.
+    NSError *createDirectoryError = nil;
+    if (![[NSFileManager defaultManager] createDirectoryAtPath:rootPath withIntermediateDirectories:YES attributes:nil error:&createDirectoryError]) {
+        NSLog(@"deviceSpecificEncryptionParameters: could not create rootPath %@: %@", rootPath, createDirectoryError);
+    }
     NSString *lockPath = [rootPath stringByAppendingPathComponent:@".tempkey.lock"];
     // Bounded: the holder may be suspended by iOS between taking and releasing the lock,
     // and a blocked waiter would stall the app's launch or burn an extension's budget. After
@@ -419,7 +430,28 @@ API_AVAILABLE(ios(10))
         resultData = randomData;
         // Atomic: a reader that does not take the lock (older builds) must never see a
         // torn write, which is indistinguishable from "no key yet".
-        [resultData writeToFile:filePath atomically:true];
+        // Calculator build (deep-03 C2): the write result was ignored. An
+        // unpersisted key is worse than no key -- databases created under
+        // it are unreadable next launch. Verify by re-reading; retry once
+        // (re-creating the directory); if another process won the race and
+        // persisted a different valid key, adopt the persisted one. Fail
+        // loudly rather than return an ephemeral key.
+        BOOL persisted = [resultData writeToFile:filePath atomically:true];
+        NSData *verifyData = persisted ? [NSData dataWithContentsOfFile:filePath] : nil;
+        if (![verifyData isEqualToData:resultData]) {
+            [[NSFileManager defaultManager] createDirectoryAtPath:rootPath withIntermediateDirectories:YES attributes:nil error:nil];
+            persisted = [resultData writeToFile:filePath atomically:true];
+            verifyData = persisted ? [NSData dataWithContentsOfFile:filePath] : nil;
+        }
+        if (![verifyData isEqualToData:resultData]) {
+            if (verifyData != nil && verifyData.length == 32 + 16) {
+                NSLog(@"deviceSpecificEncryptionParameters: adopting key persisted by another process");
+                resultData = verifyData;
+            } else {
+                NSLog(@"deviceSpecificEncryptionParameters: FATAL: could not persist .tempkey at %@", filePath);
+                [NSException raise:@"SGTempKeyPersistenceFailure" format:@"Could not persist database key at %@", filePath];
+            }
+        }
     }
     
     if (lockFd >= 0) {

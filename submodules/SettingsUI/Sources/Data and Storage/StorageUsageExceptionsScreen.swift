@@ -1,4 +1,5 @@
 import Foundation
+import SGHiddenChats // MARK: Swiftgram — hidden chats (D7)
 import UIKit
 import Display
 import AsyncDisplayKit
@@ -185,8 +186,12 @@ private struct StorageUsageExceptionsState: Equatable {
 private func storageUsageExceptionsScreenEntries(
     presentationData: PresentationData,
     peerExceptions: [(peer: FoundPeer, value: Int32)],
-    state: StorageUsageExceptionsState
+    state: StorageUsageExceptionsState,
+    accountId: Int64
 ) -> [StorageUsageExceptionsEntry] {
+    // D7: hidden peers are not named/counted; stored exceptions untouched.
+    let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: accountId)
+    let peerExceptions = peerExceptions.filter { !hiddenPeerIds.contains($0.peer.peer.id.toInt64()) }
     var entries: [StorageUsageExceptionsEntry] = []
     
     entries.append(.addException(presentationData.strings.Notification_Exceptions_AddException))
@@ -429,16 +434,17 @@ public func storageUsageExceptionsScreen(
     let signal = combineLatest(queue: .mainQueue(),
         context.sharedContext.presentationData,
         peerExceptions,
-        statePromise.get()
+        statePromise.get(),
+        sgHiddenChatsDidChangeSignal()
     )
     |> deliverOnMainQueue
-    |> map { presentationData, peerExceptions, state -> (ItemListControllerState, (ItemListNodeState, Any)) in
+    |> map { presentationData, peerExceptions, state, _ -> (ItemListControllerState, (ItemListNodeState, Any)) in
         let leftNavigationButton = isModal ? ItemListNavigationButton(content: .icon(.close), style: .regular, enabled: true, action: {
             dismissImpl?()
         }) : nil
         
         let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text(presentationData.strings.Notifications_ExceptionsTitle), leftNavigationButton: leftNavigationButton, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back), animateChanges: false)
-        let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: storageUsageExceptionsScreenEntries(presentationData: presentationData, peerExceptions: peerExceptions, state: state), style: .blocks, emptyStateItem: nil, animateChanges: false)
+        let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: storageUsageExceptionsScreenEntries(presentationData: presentationData, peerExceptions: peerExceptions, state: state, accountId: context.account.id.int64), style: .blocks, emptyStateItem: nil, animateChanges: false)
         
         return (controllerState, (listState, arguments))
     }

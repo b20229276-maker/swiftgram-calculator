@@ -68,6 +68,17 @@ public final class PatternLockViewController: UIViewController {
 
     public weak var delegate: PatternLockViewControllerDelegate?
 
+    /// Host authorization check consulted immediately before a new
+    /// pattern is committed (audit H1). Settings sets this to re-validate
+    /// the settings PIN session (operation still accepted and session
+    /// still valid) so a session revoked by backgrounding/locking/account
+    /// switch — or expired — cannot complete an in-flight enrollment.
+    /// When set, the check and the store write run as one main-queue
+    /// unit, so a main-queue revocation cannot interleave between them.
+    /// Returning `false` aborts enrollment and reports cancellation.
+    /// Nil (app-lock verify) keeps the background enrollment path.
+    public var shouldCommitPatternChange: (() -> Bool)?
+
     private let store: PatternLockStore
     private let mode: Mode
     /// Verify mode: whether the screen can be dismissed without unlocking
@@ -90,6 +101,12 @@ public final class PatternLockViewController: UIViewController {
     private var pendingPattern: [Int] = []
     private var cooldownTimer: Timer?
     private var isVerifying: Bool = false
+    /// In-memory failure bookkeeping (audit M2): if persisting a failure
+    /// to the Keychain fails, the store still reports `.mismatch`, and
+    /// this counter imposes the same 6-failure / 60 s cooldown locally
+    /// so write failures cannot grant unlimited guesses.
+    private var consecutiveMismatches: Int = 0
+    private var localCooldownDeadlineUptime: TimeInterval = 0
 
     /// - Parameters:
     ///   - scope: `.appLock` or `.hiddenChats` — separate stored hashes.
@@ -118,6 +135,7 @@ public final class PatternLockViewController: UIViewController {
     }
 
     deinit {
+        NotificationCenter.default.removeObserver(self)
         self.cooldownTimer?.invalidate()
         // The pending first draw must not outlive the screen.
         self.pendingPattern = []
@@ -153,6 +171,7 @@ public final class PatternLockViewController: UIViewController {
         self.cooldownTimerLabel.font = UIFont.systemFont(ofSize: 15.0)
         self.cooldownTimerLabel.textColor = .systemRed
         self.cooldownTimerLabel.textAlignment = .center
+        self.cooldownTimerLabel.numberOfLines = 0
         self.cooldownTimerLabel.isHidden = true
         self.view.addSubview(self.cooldownTimerLabel)
 
@@ -165,8 +184,47 @@ public final class PatternLockViewController: UIViewController {
             self.navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .cancel, target: self, action: #selector(self.cancelPressed))
         }
 
+        // Audit H2: the drawn path must never survive into the app
+        // switcher / covering-view snapshot. Clear and hide it as soon
+        // as the app resigns active (before the system snapshot), and
+        // restore on becoming active again.
+        NotificationCenter.default.addObserver(self, selector: #selector(self.applicationWillResignActive), name: UIApplication.willResignActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.applicationDidEnterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.applicationDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
+
         self.updateTexts()
         self.refreshCooldown()
+    }
+
+    @objc private func applicationWillResignActive() {
+        self.clearDrawnPatternForSnapshot()
+    }
+
+    @objc private func applicationDidEnterBackground() {
+        self.clearDrawnPatternForSnapshot()
+    }
+
+    @objc private func applicationDidBecomeActive() {
+        self.patternView.isHidden = false
+        if self.isViewLoaded {
+            self.refreshCooldown()
+        }
+    }
+
+    private func clearDrawnPatternForSnapshot() {
+        self.patternView.clear()
+        self.patternView.isHidden = true
+        // A half-finished enrollment must not resume after backgrounding:
+        // drop the pending first draw and restart at enter-new. The host
+        // additionally re-validates authorization at commit (H1) and
+        // pops this screen on settings-session revocation.
+        self.pendingPattern = []
+        if self.step == .confirmNew {
+            self.step = .enterNew
+            if self.isViewLoaded {
+                self.updateTexts()
+            }
+        }
     }
 
     public override func viewDidLayoutSubviews() {
@@ -177,29 +235,55 @@ public final class PatternLockViewController: UIViewController {
         let width = bounds.width
         let margin: CGFloat = 24.0
 
-        self.titleLabel.frame = CGRect(x: margin, y: safeTop + 24.0, width: width - 2.0 * margin, height: 30.0)
-        self.subtitleLabel.frame = CGRect(x: margin, y: self.titleLabel.frame.maxY + 8.0, width: width - 2.0 * margin, height: 44.0)
+        // Audit M6: size the grid from height as well as width, so in
+        // landscape / short-height layouts the grid and the PIN button
+        // do not overlap and the bottom dots stay reachable. Compact
+        // heights shrink the label block and drop the info label.
+        let compact = bounds.height < 500.0
+        let titleHeight: CGFloat = compact ? 26.0 : 30.0
+        let subtitleHeight: CGFloat = compact ? 22.0 : 44.0
+        let infoHeight: CGFloat = compact ? 0.0 : 40.0
+        self.infoLabel.isHidden = compact
+        let pinVisible = !self.pinButton.isHidden
+        let topBlock = safeTop + 24.0 + titleHeight + 8.0 + subtitleHeight + 16.0
+        let cooldownHeight: CGFloat = compact ? 22.0 : 36.0
+        let bottomBlock = 12.0 + cooldownHeight + 6.0 + infoHeight + (pinVisible ? 60.0 : 8.0) + safeBottom
+        let gridSide = max(0.0, min(width - 2.0 * margin, 320.0, bounds.height - topBlock - bottomBlock))
 
-        let gridSide = min(width - 2.0 * margin, 320.0)
+        self.titleLabel.frame = CGRect(x: margin, y: safeTop + 24.0, width: width - 2.0 * margin, height: titleHeight)
+        self.subtitleLabel.frame = CGRect(x: margin, y: self.titleLabel.frame.maxY + 8.0, width: width - 2.0 * margin, height: subtitleHeight)
         self.patternView.frame = CGRect(x: (width - gridSide) / 2.0, y: self.subtitleLabel.frame.maxY + 16.0, width: gridSide, height: gridSide)
-
-        self.cooldownTimerLabel.frame = CGRect(x: margin, y: self.patternView.frame.maxY + 12.0, width: width - 2.0 * margin, height: 22.0)
-        self.infoLabel.frame = CGRect(x: margin, y: self.patternView.frame.maxY + 40.0, width: width - 2.0 * margin, height: 40.0)
+        self.cooldownTimerLabel.frame = CGRect(x: margin, y: self.patternView.frame.maxY + 12.0, width: width - 2.0 * margin, height: cooldownHeight)
+        self.infoLabel.frame = CGRect(x: margin, y: self.cooldownTimerLabel.frame.maxY + 6.0, width: width - 2.0 * margin, height: infoHeight)
         self.pinButton.frame = CGRect(x: margin, y: bounds.height - safeBottom - 60.0, width: width - 2.0 * margin, height: 44.0)
+    }
+
+    public override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        // Audit M5: cooldown state must not stick disabled after this
+        // screen was covered and re-shown; refresh on every appearance.
+        self.patternView.isHidden = false
+        self.updateTexts()
+        self.refreshCooldown()
     }
 
     public override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         self.cooldownTimer?.invalidate()
         self.cooldownTimer = nil
+        // Audit H2: no drawn path survives being covered/dismissed.
+        self.patternView.clear()
     }
 
     @objc private func cancelPressed() {
         self.pendingPattern = []
+        self.patternView.clear()
         self.delegate?.patternLockViewControllerDidCancel(self)
     }
 
     @objc private func pinButtonPressed() {
+        self.pendingPattern = []
+        self.patternView.clear()
         self.delegate?.patternLockViewControllerDidRequestPinUnlock(self)
     }
 
@@ -216,8 +300,8 @@ public final class PatternLockViewController: UIViewController {
                 self.titleLabel.text = PatternLockStrings.choosePattern
                 self.subtitleLabel.text = PatternLockStrings.drawCurrentPattern
             case .verify:
-                self.titleLabel.text = PatternLockStrings.choosePattern
-                self.subtitleLabel.text = PatternLockStrings.drawCurrentPattern
+                self.titleLabel.text = PatternLockStrings.patternLockTitle
+                self.subtitleLabel.text = PatternLockStrings.drawPattern
             }
         case .enterNew:
             self.titleLabel.text = PatternLockStrings.choosePattern
@@ -243,14 +327,37 @@ public final class PatternLockViewController: UIViewController {
     private func refreshCooldown() {
         self.cooldownTimer?.invalidate()
         self.cooldownTimer = nil
-        let remaining: Int
-        do {
-            remaining = try self.store.cooldownRemaining()
-        } catch {
-            remaining = 0
+        // The cooldown gates verification only. Enrollment (enter/confirm
+        // new) is reached after PIN authentication in settings and must
+        // stay usable even while a verify cooldown is running — that is
+        // the forgotten-pattern / corrupt-record recovery path (C2/C3).
+        guard self.step == .verifyCurrent else {
+            self.patternView.isInputEnabled = !self.isVerifying
+            self.cooldownTimerLabel.isHidden = true
+            return
         }
+        let storeRemaining: Int
+        do {
+            storeRemaining = try self.store.cooldownRemaining()
+        } catch {
+            // Attempts state unreadable (Keychain read failure; a corrupt
+            // record self-heals in the store). Fail safe: refuse pattern
+            // input and say so, instead of enabling unlimited draws or
+            // masking it as a wrong pattern (audit C3). The PIN path
+            // remains available.
+            self.patternView.isInputEnabled = false
+            self.cooldownTimerLabel.isHidden = false
+            self.cooldownTimerLabel.text = PatternLockStrings.patternUnavailable
+            self.cooldownTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                self.refreshCooldown()
+            }
+            return
+        }
+        let localRemaining = Int(max(0.0, ceil(self.localCooldownDeadlineUptime - ProcessInfo.processInfo.systemUptime)))
+        let remaining = max(storeRemaining, localRemaining)
         guard remaining > 0 else {
-            self.patternView.isInputEnabled = true
+            self.patternView.isInputEnabled = !self.isVerifying
             self.cooldownTimerLabel.isHidden = true
             return
         }
@@ -294,6 +401,9 @@ public final class PatternLockViewController: UIViewController {
 
     private func verifyCurrentPattern(_ pattern: [Int]) {
         self.isVerifying = true
+        // Audit M7: no extra draws while hashing; they would linger on
+        // screen (snapshot leak) and be silently dropped.
+        self.patternView.isInputEnabled = false
         // Hashing runs off-main (100k SHA-256 rounds); the result is
         // delivered back on main, like the stock entry controller's
         // background `verify` + main-thread completion.
@@ -305,6 +415,8 @@ public final class PatternLockViewController: UIViewController {
                 self.isVerifying = false
                 switch result {
                 case .success:
+                    self.consecutiveMismatches = 0
+                    self.localCooldownDeadlineUptime = 0
                     self.patternView.clear()
                     switch self.mode {
                     case .verify:
@@ -312,19 +424,32 @@ public final class PatternLockViewController: UIViewController {
                     case .change:
                         self.step = .enterNew
                         self.updateTexts()
+                        self.refreshCooldown()
                     case .setup:
                         // Unreachable: setup never verifies a current
                         // pattern. Defensive — do not unlock on it.
-                        break
+                        self.refreshCooldown()
                     }
                 case .failure(let error):
                     if let patternError = error as? PatternLockError, case let .cooldown(remaining) = patternError, remaining > 0 {
                         self.patternView.clear()
                         self.refreshCooldown()
+                    } else if let patternError = error as? PatternLockError,
+                              patternError == .storageFailure || patternError == .unavailable {
+                        // Audit C3: surface storage failure distinctly;
+                        // the PIN + settings reset path is the recovery.
+                        self.patternView.clear()
+                        self.showSubtitleError(PatternLockStrings.patternUnavailable)
+                        self.refreshCooldown()
                     } else if let patternError = error as? PatternLockError, patternError == .notEnrolled {
                         self.patternView.clear()
-                        self.showSubtitleError(PatternLockStrings.wrongPattern)
+                        self.showSubtitleError(PatternLockStrings.patternUnavailable)
+                        self.refreshCooldown()
                     } else {
+                        self.consecutiveMismatches += 1
+                        if self.consecutiveMismatches >= PatternLockStore.maxFailuresBeforeCooldown {
+                            self.localCooldownDeadlineUptime = ProcessInfo.processInfo.systemUptime + PatternLockStore.cooldownSeconds
+                        }
                         self.patternView.showError()
                         self.showSubtitleError(PatternLockStrings.wrongPattern)
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
@@ -338,7 +463,42 @@ public final class PatternLockViewController: UIViewController {
     }
 
     private func enrollPattern(_ pattern: [Int]) {
+        // Audit H1: when the host supplies an authorization check
+        // (settings), run check + commit as one main-queue unit so a
+        // session revocation (delivered on main) cannot interleave, and
+        // abort without writing if authorization is gone. The iterated
+        // hash runs on main in this path — a one-off settings action,
+        // correctness over the brief stall.
+        if let shouldCommit = self.shouldCommitPatternChange {
+            self.isVerifying = true
+            self.patternView.isInputEnabled = false
+            guard shouldCommit() else {
+                self.isVerifying = false
+                self.pendingPattern = []
+                self.patternView.clear()
+                self.delegate?.patternLockViewControllerDidCancel(self)
+                return
+            }
+            let result: Result<Void, Error> = Result { try self.store.setPattern(pattern) }
+            self.isVerifying = false
+            switch result {
+            case .success:
+                self.patternView.clear()
+                self.delegate?.patternLockViewControllerDidSetPattern(self)
+            case .failure:
+                self.patternView.showError()
+                self.showSubtitleError(PatternLockStrings.patternUnavailable)
+                self.step = .enterNew
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                    self?.patternView.clear()
+                    self?.updateTexts()
+                    self?.refreshCooldown()
+                }
+            }
+            return
+        }
         self.isVerifying = true
+        self.patternView.isInputEnabled = false
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             let result: Result<Void, Error> = Result { try self.store.setPattern(pattern) }
@@ -351,11 +511,12 @@ public final class PatternLockViewController: UIViewController {
                     self.delegate?.patternLockViewControllerDidSetPattern(self)
                 case .failure:
                     self.patternView.showError()
-                    self.showSubtitleError(PatternLockStrings.wrongPattern)
+                    self.showSubtitleError(PatternLockStrings.patternUnavailable)
                     self.step = .enterNew
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
                         self?.patternView.clear()
                         self?.updateTexts()
+                        self?.refreshCooldown()
                     }
                 }
             }

@@ -30,5 +30,7 @@ public enum SGProForwardStrings {
     public static let userMessagesTitle = "Messages from This User"
     public static let goToMessageTitle = "Go to Message"
     public static let unreadOnlyTitle = "Unread Only"
-    public static let countOnlyUnmutedTitle = "Count Only Unmuted"
+    /// Menu label discloses the side effect (audit D10-08): Unread Only
+    /// is backed by a real synced folder, visible on other devices.
+    public static let unreadOnlyMenuTitle = "Unread Only (synced folder)"
 }

@@ -12,6 +12,9 @@ import SGLogging
 import SGStrings
 import SGSimpleSettings
 import SGCalculatorGate
+import SGAppGroupIdentifier
+import SGHiddenAccounts
+import SGHiddenChats
 //
 import UIKit
 import SwiftSignalKit
@@ -258,6 +261,26 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
     private var statusBarHost: ApplicationStatusBarHost?
     private var dataImportSplash: LegacyDataImportSplash?
     private var memoryUsageOverlayView: UILabel?
+
+    // MARK: Swiftgram — calculator-gate deferrals. While the gate is
+    // locked, nothing Telegram-related may present or act: recovery-reset
+    // alerts are queued here and presented only after the secret code,
+    // and the latest external deep/universal link is queued and replayed
+    // after unlock instead of executing underneath the calculator.
+    private var sgPendingRecoveryPresentations: [(controller: UIViewController, completion: () -> Void)] = []
+    private weak var sgPresentedRecoveryController: UIViewController?
+    private enum SGDeferredExternalAction {
+        case openUrl(URL)
+        case openUrlWhenReady(accountId: AccountRecordId?, url: URL, external: Bool)
+    }
+    private var sgDeferredExternalAction: SGDeferredExternalAction?
+    // MARK: Swiftgram — set only when launch cannot proceed at all (no
+    // app-group container AND no sandbox fallback). The alert is
+    // presented from attach(scene:) after makeKeyAndVisible, never
+    // during didFinishLaunching: a pre-scene presentNative is dismissed
+    // by attach's root-VC re-assignment, which used to leave a
+    // calculator that unlocked onto a blank window (deep-03 C1).
+    private var sgLaunchFailureMessage: String?
     
     private let crashReportPromptDisposable = MetaDisposable()
     private var buildConfig: BuildConfig?
@@ -329,7 +352,12 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
         let appGroupName = "group.\(baseAppBundleId)"
 
         let configuration = URLSessionConfiguration.background(withIdentifier: identifier)
-        configuration.sharedContainerIdentifier = appGroupName
+        // Calculator build: only claim the shared container when the
+        // app-group entitlement is actually granted; under the sandbox
+        // fallback there is no shared container to claim.
+        if sgAppGroupContainerIsAvailable() {
+            configuration.sharedContainerIdentifier = appGroupName
+        }
         configuration.isDiscretionary = false
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
         self.urlSessions.append(session)
@@ -462,7 +490,34 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
         self.nativeWindow = window
         // MARK: Swiftgram
         NSLog("[SG.Launch] Window created; checking recovery settings")
-        let sgPresentRecovery: SGResetPresenter = { [weak window] controller, completion in
+        // MARK: Swiftgram - Calculator gate (SGCalculatorGate)
+        // The app launches as a working calculator; the real Telegram UI is
+        // hidden behind it (mainWindow.coveringView sits above the root
+        // controller) until the secret code is entered. Telegram keeps
+        // initialising underneath, exactly as in the Android APK where
+        // LaunchActivity stays logged in behind MainActivity. The gate is
+        // in-memory only: a killed app always starts gated again, and
+        // entering the background re-locks it (handleDidEnterBackground).
+        // Disable for debugging: launch with --sg-no-calculator-gate (DEBUG).
+        // Installed BEFORE the recovery-reset checks below: the reset path
+        // returns from didFinishLaunching early, and it must never launch
+        // without the gate or present its alerts over the calculator.
+        // Recovery presentation is queued while gated and flushed by the
+        // gate's onUnlock (sgFlushPendingRecoveryPresentations).
+        self.sgInstallCalculatorGate()
+        if application.alternateIconName != nil {
+            application.setAlternateIconName(nil, completionHandler: nil)
+        }
+        let sgPresentRecovery: SGResetPresenter = { [weak self, weak window] controller, completion in
+            guard let self else {
+                window?.rootViewController?.present(controller, animated: false, completion: completion)
+                return
+            }
+            if CalculatorGate.isGateLocked {
+                self.sgPendingRecoveryPresentations.append((controller: controller, completion: completion))
+                return
+            }
+            self.sgPresentedRecoveryController = controller
             window?.rootViewController?.present(controller, animated: false, completion: completion)
         }
         if sgHardReset(present: sgPresentRecovery, beforePresent: { self.window?.makeKeyAndVisible() }) {
@@ -471,17 +526,6 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
         if sgDBResetIfNeeded(present: sgPresentRecovery, beforePresent: { self.window?.makeKeyAndVisible() }) {
             return true
         }
-        // MARK: Swiftgram - Calculator gate (SGCalculatorGate)
-        // The app launches as a working calculator; the real Telegram UI is
-        // hidden behind it (mainWindow.coveringView sits above the root
-        // controller) until the secret code is entered. Telegram keeps
-        // initialising underneath, exactly as in the Android APK where
-        // LaunchActivity stays logged in behind MainActivity. The gate is
-        // in-memory only: a killed app always starts gated again.
-        // Disable for debugging: launch with --sg-no-calculator-gate (DEBUG).
-        // Installed by sgInstallCalculatorGate(), which is also called from
-        // handleWillEnterForeground() as defence in depth (see there).
-        self.sgInstallCalculatorGate()
         NSLog("[SG.Launch] Starting crash collector")
         CrashReportCollector.shared.start()
         NSLog("[SG.Launch] Starting normal initialization")
@@ -611,7 +655,12 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
             BuildConfig.keychainAccessGroup(baseAppBundleId: baseAppBundleId)
         })
         NSLog("[SG.Launch] Resolving app-group container") // MARK: Swiftgram
-        let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
+        // Calculator build (Worker E §7.1 / deep-03 C1): fall back to a
+        // sandbox container when the signed app lacks the app-group
+        // entitlement, instead of dead-ending at "Error 2". The entitled
+        // path is unchanged; appGroupName is still used above for the
+        // passcode environment.
+        let maybeAppGroupUrl = sgAppGroupContainerURL()
         NSLog("[SG.Launch] App-group container resolved: \(maybeAppGroupUrl != nil)") // MARK: Swiftgram
         
         let buildConfig = BuildConfig(baseAppBundleId: baseAppBundleId)
@@ -736,7 +785,14 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
         )
         
         guard let appGroupUrl = maybeAppGroupUrl else {
-            self.mainWindow?.presentNative(UIAlertController(title: nil, message: "Error 2", preferredStyle: .alert))
+            // Reached only if even the sandbox fallback container could
+            // not be created. Do NOT present here (pre-scene alerts are
+            // dismissed by attach) and do NOT let the gate unlock into
+            // the never-built window: record the failure, attach
+            // presents it after makeKeyAndVisible, and the gate's
+            // onUnlock refuses while it is set (deep-03 C1).
+            self.sgLaunchFailureMessage = "Error 2: app-group container unavailable and sandbox fallback could not be created. Re-sign with the app-group entitlement group.\(baseAppBundleId)."
+            NSLog("[SG.Launch] ERROR: %@", self.sgLaunchFailureMessage ?? "Error 2")
             return true
         }
         
@@ -755,7 +811,13 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
             LoggingSettings.defaultSettings = LoggingSettings(logToFile: false, logToConsole: false, redactSensitiveData: true)
         }
         
+        // MARK: Swiftgram — launch-arg test paths are DEBUG-only; a
+        // release build must not switch data paths on an argument.
+        #if DEBUG
         let isUITest = CommandLine.arguments.contains("--ui-test")
+        #else
+        let isUITest = false
+        #endif
 
         let rootPath: String
         if isUITest {
@@ -1009,17 +1071,11 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
                 }
             })
         }, requestSiriAuthorization: { completion in
-            if #available(iOS 10, *) {
-                INPreferences.requestSiriAuthorization { status in
-                    if case .authorized = status {
-                        completion(true)
-                    } else {
-                        completion(false)
-                    }
-                }
-            } else {
-                completion(false)
-            }
+            // Calculator build (Worker E §7.3): Siri removed (no Intents
+            // extension, no NSSiriUsageDescription). Never request Siri
+            // authorization -- doing so without the usage description
+            // is a TCC crash if enable_siri is ever flipped back on.
+            completion(false)
         }, siriAuthorization: {
             if buildConfig.isSiriEnabled {
                 if #available(iOS 10, *) {
@@ -1046,68 +1102,16 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
         }, dismissNativeController: {
             self.window?.rootViewController?.dismiss(animated: true, completion: nil)
         }, getAvailableAlternateIcons: {
-            if #available(iOS 10.3, *) {
-                var icons = [
-                    PresentationAppIcon(name: "BlueIcon", imageName: "BlueIcon", isDefault: buildConfig.isAppStoreBuild),
-                    PresentationAppIcon(name: "New2", imageName: "New2"),
-                    PresentationAppIcon(name: "New1", imageName: "New1"),
-                    PresentationAppIcon(name: "BlackIcon", imageName: "BlackIcon"),
-                    PresentationAppIcon(name: "BlueClassicIcon", imageName: "BlueClassicIcon"),
-                    PresentationAppIcon(name: "BlackClassicIcon", imageName: "BlackClassicIcon"),
-                    PresentationAppIcon(name: "BlueFilledIcon", imageName: "BlueFilledIcon"),
-                    PresentationAppIcon(name: "BlackFilledIcon", imageName: "BlackFilledIcon")
-                ]
-                if buildConfig.isInternalBuild {
-                    icons.append(PresentationAppIcon(name: "WhiteFilledIcon", imageName: "WhiteFilledIcon"))
-                }
-                
-                icons.append(PresentationAppIcon(name: "Premium", imageName: "Premium", isPremium: true))
-                icons.append(PresentationAppIcon(name: "PremiumTurbo", imageName: "PremiumTurbo", isPremium: true))
-                icons.append(PresentationAppIcon(name: "PremiumBlack", imageName: "PremiumBlack", isPremium: true))
-                
-                
-                // MARK: Swiftgram
-                icons = [
-                    PresentationAppIcon(name: "SGDefault", imageName: "SGDefault", isDefault: true),
-                    PresentationAppIcon(name: "SGBlack", imageName: "SGBlack"),
-                    PresentationAppIcon(name: "SGLegacy", imageName: "SGLegacy"),
-                    PresentationAppIcon(name: "SGInverted", imageName: "SGInverted"),
-                    PresentationAppIcon(name: "SGWhite", imageName: "SGWhite"),
-                    PresentationAppIcon(name: "SGNight", imageName: "SGNight"),
-                    PresentationAppIcon(name: "SGSky", imageName: "SGSky"),
-                    PresentationAppIcon(name: "SGTitanium", imageName: "SGTitanium"),
-                    PresentationAppIcon(isSGPro: true, name: "SGPro", imageName: "SGPro"),
-                    PresentationAppIcon(isSGPro: true, name: "SGDay", imageName: "SGDay"),
-                    PresentationAppIcon(isSGPro: true, name: "SGGold", imageName: "SGGold"),
-                    SGSimpleSettings.shared.duckyAppIconAvailable ? PresentationAppIcon(isSGPro: true, name: "SGDucky", imageName: "SGDucky") : PresentationAppIcon(name: "", imageName: ""), // Empty
-                    PresentationAppIcon(name: "SGNeon", imageName: "SGNeon"),
-                    PresentationAppIcon(name: "SGNeonBlue", imageName: "SGNeonBlue"),
-                    PresentationAppIcon(name: "SGGlass", imageName: "SGGlass"),
-                    PresentationAppIcon(name: "SGSparkling", imageName: "SGSparkling"),
-                ]
-
-                if Bundle.main.appStoreReceiptURL?.lastPathComponent == "sandboxReceipt" {
-                    icons.append(PresentationAppIcon(name: "SGBeta", imageName: "SGBeta"))
-                }
-                //
-                
-                return icons
-            } else {
-                return []
-            }
+            // Calculator disguise: no alternate icons.
+            return []
         }, getAlternateIconName: {
             if #available(iOS 10.3, *) {
                 return application.alternateIconName
             } else {
                 return nil
             }
-        }, requestSetAlternateIconName: { name, completion in
-            application.setAlternateIconName(name, completionHandler: { error in
-                if let error = error {
-                   Logger.shared.log("App \(self.episodeId)", "failed to set alternate icon with error \(error.localizedDescription)")
-                }
-                completion(error == nil)
-            })
+        }, requestSetAlternateIconName: { _, completion in
+            completion(false)
         }, forceOrientation: { orientation in
             let value = orientation.rawValue
             if #available(iOSApplicationExtension 16.0, iOS 16.0, *) {
@@ -1226,8 +1230,22 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
                     if self.dataImportSplash == nil {
                         self.dataImportSplash = makeLegacyDataImportSplash(theme: initialPresentationDataAndSettings.presentationData.theme, strings: initialPresentationDataAndSettings.presentationData.strings)
                         self.dataImportSplash?.serviceAction = {
-                            self.debugPressed()
+                            // MARK: Swiftgram — the log share sheet must
+                            // never surface over the calculator gate.
+                            if !CalculatorGate.isGateLocked {
+                                self.debugPressed()
+                            }
                         }
+                    }
+                    // MARK: Swiftgram — the splash shares the single
+                    // coveringView slot with the calculator gate and
+                    // must never evict it: while gated, the splash is
+                    // only tracked (progress keeps updating invisibly)
+                    // and is installed by the gate's onUnlock if the
+                    // upgrade is still running then. Installing it here
+                    // and clearing the slot on completion previously
+                    // exposed Telegram without the secret code.
+                    if !CalculatorGate.isGateLocked {
                         self.mainWindow.coveringView = self.dataImportSplash
                     }
                     self.dataImportSplash?.progress = (.generic, progress)
@@ -1236,6 +1254,9 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
                     if self.mainWindow.coveringView === dataImportSplash {
                         self.mainWindow.coveringView = nil
                     }
+                    // MARK: Swiftgram — if the slot is now empty while
+                    // still gated, the gate goes back up immediately.
+                    self.sgInstallCalculatorGate()
                 }
             }, appDelegate: self, testingEnvironment: isUITest)
             navigationBarOverflowMenuPresenter = { [weak sharedContext] sourceView, items in
@@ -1290,7 +1311,26 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
                 }
             }
             
-            let notificationManager = SharedNotificationManager(episodeId: self.episodeId, application: application, clearNotificationsManager: clearNotificationsManager, inForeground: applicationBindings.applicationInForeground, accounts: sharedContext.activeAccountContexts |> map { primary, accounts, _ in accounts.map({ ($0.1.account, $0.1.account.id == primary?.account.id) }) }, pollLiveLocationOnce: { accountId in
+            let notificationManager = SharedNotificationManager(episodeId: self.episodeId, application: application, clearNotificationsManager: clearNotificationsManager, inForeground: applicationBindings.applicationInForeground, accounts: combineLatest(sharedContext.activeAccountContexts, Signal<Void, NoError>.single(()) |> then(Signal<Void, NoError> { subscriber in
+                // Calculator build (Worker C P2): re-emit when hidden/muted
+                // state changes so hiding an account takes effect in the
+                // notification feed immediately, not at next account change.
+                let observer = NotificationCenter.default.addObserver(forName: SGHiddenAccounts.didChangeNotification, object: nil, queue: nil) { _ in
+                    subscriber.putNext(())
+                }
+                return ActionDisposable {
+                    NotificationCenter.default.removeObserver(observer)
+                }
+            })) |> map { activeAccounts, _ in
+                // Hidden/muted accounts must never reach the notification
+                // manager (banner/sound/badge leak if notifications return).
+                activeAccounts.accounts.compactMap { account -> (Account, Bool)? in
+                    if SGHiddenAccounts.shared.shouldSuppressNotification(forAccountId: account.0.int64) {
+                        return nil
+                    }
+                    return (account.1.account, account.1.account.id == activeAccounts.primary?.account.id)
+                }
+            }, pollLiveLocationOnce: { accountId in
                 let _ = (self.context.get()
                 |> filter {
                     return $0 != nil
@@ -1896,6 +1936,16 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
         self.mainWindow?.updateDeviceMetrics()
         self.window?.makeKeyAndVisible()
 
+        // Calculator build (deep-03 C1): launch-failure alert, presented
+        // only now that the window is key/visible and the root VC will
+        // not be re-assigned again, with an OK button so it can always
+        // be dismissed back to the calculator.
+        if let sgLaunchFailureMessage = self.sgLaunchFailureMessage {
+            let alert = UIAlertController(title: nil, message: sgLaunchFailureMessage, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default, handler: nil))
+            self.window?.rootViewController?.present(alert, animated: false, completion: nil)
+        }
+
         for context in connectionOptions.urlContexts {
             let url = context.url
             if let buildConfig = self.buildConfig, url.scheme == "tg" || url.scheme == "ton" || url.scheme == buildConfig.appSpecificUrlScheme || WalletContext.isTonConnectUrl(url.absoluteString) {
@@ -2146,6 +2196,13 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
     }
 
     func handleDidEnterBackground() {
+        // MARK: Swiftgram — re-gate on backgrounding, before anything
+        // else: the next foreground session (and the app-switcher
+        // snapshot) shows the calculator, never the open chat. This is
+        // deliberately only on didEnterBackground, not willResignActive,
+        // so transient interruptions (Face ID, Control Centre, call
+        // banner) don't interrupt normal use in the same session.
+        self.sgRelockCalculatorGate()
         let _ = (self.sharedContextPromise.get()
         |> take(1)
         |> deliverOnMainQueue).start(next: { sharedApplicationContext in
@@ -2194,22 +2251,32 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
 
     // MARK: Swiftgram - Calculator gate (SGCalculatorGate)
     // Installs the calculator gate as window.coveringView. Called from
-    // didFinishLaunching and, as defence in depth, from
-    // handleWillEnterForeground(): the gate and the stock passcode lock
-    // share the single coveringView slot, so if anything ever clears the
-    // slot while the app is still gated (e.g. AppLock's clear path), the
-    // gate is re-installed on foreground instead of leaving Telegram
-    // exposed without the code.
-    // The `coveringView == nil` guard is deliberate: it only fills an
-    // empty slot. If another view legitimately owns the slot (e.g. the
-    // AppLock lock snapshot, or the data-import splash at launch) it is
-    // left alone — Telegram is still hidden behind it, and replacing it
-    // could fight AppLock's presentation order. AppLock itself is also
-    // guarded (AppLock.swift) so it never replaces the gate.
+    // didFinishLaunching (before the recovery-reset checks),
+    // handleDidEnterBackground (via sgRelockCalculatorGate),
+    // handleWillEnterForeground and handleDidBecomeActive as defence in
+    // depth, and after the data-import splash clears the slot.
+    //
+    // Slot ownership: while the gate is locked it owns the single
+    // coveringView slot outright. If another view is in the slot (the
+    // AppLock lock snapshot installed on resign-active, a data-import
+    // splash), the gate reclaims it — otherwise foregrounding could
+    // clear that view and expose Telegram without the secret code.
+    // The displaced splash is tracked in dataImportSplash and installed
+    // after unlock if still running; AppLock's clear path is
+    // identity-checked, so it cannot clear the gate it no longer owns.
+    // AppLock likewise never replaces the gate (AppLock.swift), and its
+    // PIN/pattern controllers are deferred until gate unlock.
     private func sgInstallCalculatorGate() {
-        guard CalculatorGate.isEnabled, !CalculatorGate.isUnlockedThisLaunch,
-              let mainWindow = self.mainWindow,
-              mainWindow.coveringView == nil else { return }
+        guard CalculatorGate.isGateLocked,
+              let mainWindow = self.mainWindow else { return }
+        // Nothing Telegram-related above the calculator: no app-badge
+        // glyph (coveringView sits below badgeView) and no system
+        // keyboard from an input focused underneath.
+        mainWindow.setForceBadgeHidden(true)
+        mainWindow.hostView.containerView.endEditing(true)
+        if mainWindow.coveringView is CalculatorGateView {
+            return
+        }
         let gate = CalculatorGateView(frame: CGRect(origin: .zero, size: mainWindowScreenBounds.size))
         gate.onUnlock = { [weak self, weak gate] in
             guard let self else { return }
@@ -2225,16 +2292,109 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
                 gate?.showOpenFailed()
                 return
             }
-            CalculatorGate.isUnlockedThisLaunch = true
+            // Calculator build (deep-03 C1): if launch failed before any
+            // context was built, unlocking would reveal a blank window.
+            // Stay gated and show the diagnosable error instead.
+            if let sgLaunchFailureMessage = self.sgLaunchFailureMessage {
+                gate?.showOpenFailed()
+                let alert = UIAlertController(title: nil, message: sgLaunchFailureMessage, preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "OK", style: .default, handler: nil))
+                self.window?.rootViewController?.present(alert, animated: true, completion: nil)
+                return
+            }
             gate?.resetAfterUnlock()
-            mainWindow.coveringView = nil
+            // Identity check: only clear the slot if this gate still
+            // owns it. If something else owns it (splash/AppLock), it
+            // clears itself; unlock must not remove it.
+            if let gate, mainWindow.coveringView === gate {
+                mainWindow.coveringView = nil
+            }
+            // Posts didUnlockNotification: AppLock now presents the
+            // PIN/pattern lock if locked — calculator first, then lock.
+            CalculatorGate.markUnlocked()
+            // A data-import upgrade that was running behind the gate
+            // shows its splash now, until it completes.
+            if let dataImportSplash = self.dataImportSplash, mainWindow.coveringView == nil {
+                mainWindow.coveringView = dataImportSplash
+            }
+            self.sgFlushPendingRecoveryPresentations()
+            self.sgReplayDeferredExternalAction()
         }
         mainWindow.coveringView = gate
     }
 
+    // MARK: Swiftgram — re-gate when the app enters the background, so
+    // the calculator is shown again on return (and in the app-switcher
+    // snapshot) instead of staying unlocked for the process lifetime.
+    private func sgRelockCalculatorGate() {
+        guard CalculatorGate.isEnabled else { return }
+        CalculatorGate.markLocked()
+        // Calculator build (Worker B patch 1): re-gating also re-locks
+        // the hidden-chats session and every per-chat lock session, so
+        // an unlocked hidden list never survives behind the calculator.
+        // (Both managers also observe didEnterBackground; this covers
+        // any future re-gate path that is not backgrounding.)
+        HiddenChatPasscodeManager.shared.lockSession()
+        HiddenChatLockManager.shared.lockAllSessions()
+        self.sgRequeuePresentedRecoveryIfNeeded()
+        if let gate = self.mainWindow?.coveringView as? CalculatorGateView {
+            // A typed (partial or complete) secret code must not remain
+            // on screen or in the snapshot.
+            gate.clearExpression()
+        }
+        self.sgInstallCalculatorGate()
+    }
+
+    // MARK: Swiftgram — recovery-reset alerts queued while gated are
+    // presented only after the secret code. Normally at most one is
+    // queued (the first alert; later ones in the flow present directly
+    // once unlocked).
+    private func sgFlushPendingRecoveryPresentations() {
+        guard !CalculatorGate.isGateLocked, !self.sgPendingRecoveryPresentations.isEmpty else { return }
+        let pending = self.sgPendingRecoveryPresentations
+        self.sgPendingRecoveryPresentations = []
+        for item in pending {
+            self.sgPresentedRecoveryController = item.controller
+            self.window?.rootViewController?.present(item.controller, animated: false, completion: item.completion)
+        }
+    }
+
+    // MARK: Swiftgram — a recovery alert already on screen when the app
+    // backgrounds is dismissed and re-queued, so it cannot sit above
+    // the calculator on return. Its original completion already fired
+    // on first presentation, so re-presentation uses an empty one.
+    private func sgRequeuePresentedRecoveryIfNeeded() {
+        guard let controller = self.sgPresentedRecoveryController,
+              controller.presentingViewController != nil else { return }
+        self.sgPresentedRecoveryController = nil
+        self.sgPendingRecoveryPresentations.insert((controller: controller, completion: {}), at: 0)
+        controller.dismiss(animated: false, completion: nil)
+    }
+
+    // MARK: Swiftgram — external links tapped while gated are replayed
+    // after unlock (latest only) instead of acting underneath the
+    // calculator. Returns true when the action was deferred.
+    private func sgDeferExternalActionIfGateLocked(_ action: SGDeferredExternalAction) -> Bool {
+        guard CalculatorGate.isGateLocked else { return false }
+        self.sgDeferredExternalAction = action
+        return true
+    }
+
+    private func sgReplayDeferredExternalAction() {
+        guard !CalculatorGate.isGateLocked, let action = self.sgDeferredExternalAction else { return }
+        self.sgDeferredExternalAction = nil
+        switch action {
+        case let .openUrl(url):
+            self.openUrl(url: url)
+        case let .openUrlWhenReady(accountId, url, external):
+            self.openUrlWhenReady(accountId: accountId, url: url, external: external)
+        }
+    }
+
     func handleWillEnterForeground() {
-        // Re-install the calculator gate if the coveringView slot was
-        // cleared while gated (see sgInstallCalculatorGate()).
+        // MARK: Swiftgram — the gate was re-locked on backgrounding;
+        // make sure the calculator owns the coveringView slot before
+        // anything else foregrounds (see sgInstallCalculatorGate()).
         self.sgInstallCalculatorGate()
         if self.isActiveValue {
             self.isInForegroundValue = true
@@ -2305,8 +2465,14 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
         }
         
         //cancelWindowPanGestures(view: self.mainWindow.hostView.containerView)
+
+        // MARK: Swiftgram — defence in depth: if the coveringView slot
+        // was cleared while still gated, the calculator goes back up
+        // (and badge/keyboard are re-suppressed). No-op once unlocked,
+        // so normal foreground use is uninterrupted.
+        self.sgInstallCalculatorGate()
     }
-    
+
     func applicationWillTerminate(_ application: UIApplication) {
         Logger.shared.log("App \(self.episodeId)", "terminating")
     }
@@ -2520,6 +2686,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
                 phoneNumber: phoneNumber.flatMap(formatPhoneNumber),
                 isVideo: isVideo,
                 displayTitle: displayTitle,
+                suppressIdentity: SGHiddenAccounts.shared.shouldSuppressNotification(forAccountId: accountId.int64),
                 completion: { error in
                     if let error = error {
                         if error.domain == "com.apple.CallKit.error.incomingcall" && (error.code == -3 || error.code == 3) {
@@ -2641,6 +2808,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
                 phoneNumber: phoneNumber.flatMap(formatPhoneNumber),
                 isVideo: callUpdate.isVideo,
                 displayTitle: callUpdate.peer.debugDisplayTitle,
+                suppressIdentity: SGHiddenAccounts.shared.shouldSuppressNotification(forAccountId: accountId.int64),
                 completion: { error in
                     if let error = error {
                         if error.domain == "com.apple.CallKit.error.incomingcall" && (error.code == -3 || error.code == 3) {
@@ -2810,6 +2978,11 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
     #endif
     
     private func openUrl(url: URL) {
+        // MARK: Swiftgram — deep/universal links must not act
+        // underneath the calculator; replay after the secret code.
+        if self.sgDeferExternalActionIfGateLocked(.openUrl(url)) {
+            return
+        }
         let _ = (self.sharedContextPromise.get()
         |> take(1)
         |> mapToSignal { sharedApplicationContext -> Signal<(SharedAccountContextImpl, AuthorizedApplicationContext?, UnauthorizedApplicationContext?), NoError> in
@@ -2821,6 +2994,11 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
             }
         }
         |> deliverOnMainQueue).start(next: { sharedContext, context, authContext in
+            // MARK: Swiftgram — re-check at execution time: the app may
+            // have re-gated (backgrounded) while this signal was pending.
+            if self.sgDeferExternalActionIfGateLocked(.openUrl(url)) {
+                return
+            }
             let url = sgActionRequestHandlerSanitizer(url) // MARK: Swiftgram
             if let authContext = authContext, let confirmationCode = parseConfirmationCodeUrl(sharedContext: sharedContext, url: url) {
                 authContext.rootController.applyConfirmationCode(confirmationCode)
@@ -3151,6 +3329,12 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
 
     private var openUrlInProgress: URL?
     private func openUrlWhenReady(accountId: AccountRecordId? = nil, url: URL, external: Bool = false) {
+        // MARK: Swiftgram — external links must not act underneath the
+        // calculator (including switching accounts); replay after the
+        // secret code.
+        if self.sgDeferExternalActionIfGateLocked(.openUrlWhenReady(accountId: accountId, url: url, external: external)) {
+            return
+        }
         self.openUrlInProgress = url
         
         let signal = self.sharedContextPromise.get()
@@ -3171,6 +3355,11 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
         }
         self.openUrlWhenReadyDisposable.set((signal
         |> deliverOnMainQueue).start(next: { [weak self] context in
+            // MARK: Swiftgram — re-check at execution time (re-gate may
+            // have happened while this signal was pending).
+            if let self, self.sgDeferExternalActionIfGateLocked(.openUrlWhenReady(accountId: accountId, url: url, external: external)) {
+                return
+            }
             if (WalletContext.isTonConnectUrl(url.absoluteString) || url.scheme?.lowercased() == "ton"), !WalletConfiguration.with(appConfiguration: context.context.currentAppConfiguration.with { $0 }).isAvailable {
                 self?.presentWalletUnavailable(in: context)
             } else if WalletContext.isTonConnectUrl(url.absoluteString) {
@@ -3194,6 +3383,14 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
     }
     
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
+        // MARK: Swiftgram — notifications are fully disabled, but a
+        // stale/legacy notification must still never act behind the
+        // calculator: no chat opening and, in particular, no reply
+        // sending without the secret code. Dropped, not queued.
+        if CalculatorGate.isGateLocked {
+            completionHandler()
+            return
+        }
         if response.notification.request.content.userInfo[CallUnlockVideoNotificationState.userInfoKey] != nil {
             if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
                 let _ = (self.sharedContextPromise.get()
@@ -3401,6 +3598,9 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
     }
     
     override var next: UIResponder? {
+        if CalculatorGate.isGateLocked {
+            return super.next
+        }
         if let context = self.contextValue, let controller = context.context.keyShortcutsController {
             return controller
         }

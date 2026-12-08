@@ -1,4 +1,5 @@
 import Foundation
+import SGHiddenChats // MARK: Swiftgram — hidden chats (D8): mention/member suggestions
 import TelegramCore
 import SwiftSignalKit
 import AccountContext
@@ -10,6 +11,28 @@ public enum SearchPeerMembersScope {
 }
 
 public func searchPeerMembers(context: AccountContext, peerId: EnginePeer.Id, chatLocation: ChatLocation, query: String, scope: SearchPeerMembersScope) -> Signal<[EnginePeer], NoError> {
+    // D8: hidden peers are never offered as mention/member suggestions
+    // inside a visible group (both channel and legacy-group branches of
+    // the impl below), and the list re-emits on hide/unhide. The group
+    // itself is only reachable while revealed if it is the hidden chat.
+    let accountId = context.account.id.int64
+    return combineLatest(
+        searchPeerMembersImpl(context: context, peerId: peerId, chatLocation: chatLocation, query: query, scope: scope),
+        sgHiddenChatsDidChangeSignal()
+    )
+    |> map { peers, _ -> [EnginePeer] in
+        let hidden = HiddenChatStore.filterPeerIdSet(accountId: accountId)
+        guard !hidden.isEmpty else {
+            return peers
+        }
+        if hidden.contains(peerId.toInt64()) && HiddenChatPasscodeManager.shared.isSessionUnlocked {
+            return peers
+        }
+        return peers.filter { !hidden.contains($0.id.toInt64()) }
+    }
+}
+
+private func searchPeerMembersImpl(context: AccountContext, peerId: EnginePeer.Id, chatLocation: ChatLocation, query: String, scope: SearchPeerMembersScope) -> Signal<[EnginePeer], NoError> {
     let normalizedQuery = query.lowercased()
     let transformedQuery = postboxTransformedString(normalizedQuery as NSString, true, false) ?? normalizedQuery
     

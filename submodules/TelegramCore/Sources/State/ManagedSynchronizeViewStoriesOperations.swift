@@ -3,6 +3,7 @@ import Postbox
 import SwiftSignalKit
 internal import TelegramApi
 import MtProtoKit
+import SGStoryStealth
 
 private final class ManagedSynchronizeViewStoriesOperationsHelper {
     var operationDisposables: [PeerId: (Int32, Disposable)] = [:]
@@ -119,6 +120,14 @@ func managedSynchronizeViewStoriesOperations(postbox: Postbox, network: Network,
 }
 
 private func pushStoriesAreSeen(postbox: Postbox, network: Network, stateManager: AccountStateManager, peer: Peer, operation: SynchronizeViewStoriesOperation) -> Signal<Void, NoError> {
+    // Story stealth (audit 06 F3): re-check at send time. An op queued
+    // before stealth / Hide-Next-Views was enabled must not flush after
+    // activation. Drop (complete), do not defer — deferring would report
+    // the view late, after the window, which is worse. Completion lets
+    // the manager remove the log entry.
+    guard !SGStoryStealthGate.shouldSuppressStoryViewReport else {
+        return .complete()
+    }
     guard let inputPeer = apiInputPeer(peer) else {
         return .complete()
     }

@@ -397,6 +397,11 @@ private class ReplyThreadHistoryContextImpl {
                 }
             }
 
+            // Audit 03 #8: re-check before constructing either request —
+            // ghost may have been enabled during the async transaction.
+            guard GhostReadGate.shouldMarkRead() else {
+                return
+            }
             if let subPeerId {
                 let signal = strongSelf.account.network.request(Api.functions.messages.readSavedHistory(parentPeer: inputPeer, peer: subPeerId, maxId: messageIndex.id.id))
                 |> `catch` { _ -> Signal<Api.Bool, NoError> in

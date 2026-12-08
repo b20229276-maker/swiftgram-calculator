@@ -1,5 +1,6 @@
 // MARK: Swiftgram
 import SGSimpleSettings
+import SGCalculatorGate
 //
 import Foundation
 import UIKit
@@ -133,7 +134,9 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
             self.applicationInFocusDisposable = (context.sharedContext.applicationBindings.applicationIsActive
             |> distinctUntilChanged
             |> deliverOn(Queue.mainQueue())).startStrict(next: { value in
-                context.sharedContext.mainWindow?.setForceBadgeHidden(!value)
+                // Calculator build (Worker A #27 residual): never re-show
+                // the badge over the calculator gate.
+                context.sharedContext.mainWindow?.setForceBadgeHidden(!value || CalculatorGate.isGateLocked)
             })
             
             self.storyUploadEventsDisposable = (context.engine.messages.allStoriesUploadEvents()

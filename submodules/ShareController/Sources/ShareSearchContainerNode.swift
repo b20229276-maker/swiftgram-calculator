@@ -1,3 +1,4 @@
+import SGHiddenChats // MARK: Swiftgram — hidden chats (H5): share search filtering (07-F4)
 import Foundation
 import UIKit
 import AsyncDisplayKit
@@ -297,14 +298,25 @@ final class ShareSearchContainerNode: ASDisplayNode, ShareContentContainerNode {
                 |> take(1)
                 let foundLocalPeers = context.stateManager.postbox.searchPeers(query: query.lowercased())
                 |> map { peers -> [EngineRenderedPeer] in
-                    return peers.map(EngineRenderedPeer.init)
+                    // Audit 07-F4: share-sheet search respects hidden
+                    // chats + the H5 opt-in, like the peer grid does.
+                    let accountId = context.accountId.int64
+                    let hidden = HiddenChatStore.filterPeerIdSet(accountId: accountId)
+                    return peers.map(EngineRenderedPeer.init).filter {
+                        HiddenChatFilter.isDialogVisible(peerIdValue: $0.peerId.toInt64(), hidden: hidden, context: .shareSheet, accountId: accountId)
+                    }
                 }
                 let foundRemotePeers: Signal<([FoundPeer], [FoundPeer], Bool), NoError> = .single(([], [], true))
                 |> then(
                     _internal_searchPeers(accountPeerId: context.accountPeerId, postbox: context.stateManager.postbox, network: context.stateManager.network, query: query, scope: .everywhere)
                     |> delay(0.2, queue: Queue.concurrentDefaultQueue())
                     |> map { a, b -> ([FoundPeer], [FoundPeer], Bool) in
-                        return (a, b, false)
+                        let accountId = context.accountId.int64
+                        let hidden = HiddenChatStore.filterPeerIdSet(accountId: accountId)
+                        let visible: ([FoundPeer]) -> [FoundPeer] = { peers in
+                            peers.filter { HiddenChatFilter.isDialogVisible(peerIdValue: $0.peer.id.toInt64(), hidden: hidden, context: .shareSheet, accountId: accountId) }
+                        }
+                        return (visible(a), visible(b), false)
                     }
                 )
                 
@@ -461,7 +473,11 @@ final class ShareSearchContainerNode: ASDisplayNode, ShareContentContainerNode {
         |> map { value -> Bool in
             switch value {
             case let .peers(peers):
-                return !peers.isEmpty
+                let accountId = context.accountId.int64
+                let hidden = HiddenChatStore.filterPeerIdSet(accountId: accountId)
+                return peers.contains {
+                    HiddenChatFilter.isDialogVisible(peerIdValue: $0.id.toInt64(), hidden: hidden, context: .shareSheet, accountId: accountId)
+                }
             case .disabled:
                 return false
             }

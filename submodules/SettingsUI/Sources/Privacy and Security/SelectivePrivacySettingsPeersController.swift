@@ -1,4 +1,5 @@
 import Foundation
+import SGHiddenChats // MARK: Swiftgram — hidden chats (D7)
 import UIKit
 import Display
 import SwiftSignalKit
@@ -285,7 +286,12 @@ private struct SelectivePrivacyPeersControllerState: Equatable {
     }
 }
 
-private func selectivePrivacyPeersControllerEntries(presentationData: PresentationData, state: SelectivePrivacyPeersControllerState, peers: [SelectivePrivacyPeer], footer: String?) -> [SelectivePrivacyPeersEntry] {
+private func selectivePrivacyPeersControllerEntries(presentationData: PresentationData, state: SelectivePrivacyPeersControllerState, peers: [SelectivePrivacyPeer], footer: String?, accountId: Int64) -> [SelectivePrivacyPeersEntry] {
+    // D7: hidden exception peers are not named or counted; the
+    // underlying exception state (peersPromise) is untouched, and
+    // Delete All is suppressed when only hidden peers remain.
+    let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: accountId)
+    let peers = peers.filter { !hiddenPeerIds.contains($0.peer.id.toInt64()) }
     var entries: [SelectivePrivacyPeersEntry] = []
     
     let title: String
@@ -521,15 +527,23 @@ public func selectivePrivacyPeersController(context: AccountContext, title: Stri
                 let applyPeers: Signal<Void, NoError> = peersPromise.get()
                 |> take(1)
                 |> deliverOnMainQueue
-                |> mapToSignal { _ -> Signal<Void, NoError> in
+                |> mapToSignal { peers -> Signal<Void, NoError> in
                     updateState { state in
                         var state = state
                         state.enableForPremium = false
                         return state
                     }
-                    
-                    peersPromise.set(.single([]))
-                    updated([:], false, false)
+
+                    // D7: Delete All only deletes visible exceptions;
+                    // hidden peers' exceptions are preserved.
+                    let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)
+                    let remainingPeers = peers.filter { hiddenPeerIds.contains($0.peer.id.toInt64()) }
+                    peersPromise.set(.single(remainingPeers))
+                    var remainingPeerDict: [EnginePeer.Id: SelectivePrivacyPeer] = [:]
+                    for peer in remainingPeers {
+                        remainingPeerDict[peer.peer.id] = peer
+                    }
+                    updated(remainingPeerDict, false, false)
                     
                     dismissImpl?()
 
@@ -602,11 +616,12 @@ public func selectivePrivacyPeersController(context: AccountContext, title: Stri
     
     var previousPeers: [SelectivePrivacyPeer]?
     
-    let signal = combineLatest(context.sharedContext.presentationData, statePromise.get(), peersPromise.get())
+    let signal = combineLatest(context.sharedContext.presentationData, statePromise.get(), peersPromise.get(), sgHiddenChatsDidChangeSignal())
     |> deliverOnMainQueue
-    |> map { presentationData, state, peers -> (ItemListControllerState, (ItemListNodeState, Any)) in
+    |> map { presentationData, state, peers, _ -> (ItemListControllerState, (ItemListNodeState, Any)) in
+        let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)
         var rightNavigationButton: ItemListNavigationButton?
-        if !peers.isEmpty {
+        if peers.contains(where: { !hiddenPeerIds.contains($0.peer.id.toInt64()) }) {
             if state.editing {
                 rightNavigationButton = ItemListNavigationButton(content: .icon(.done), style: .bold, enabled: true, staysInRow: true, action: {
                     updateState { state in
@@ -630,7 +645,7 @@ public func selectivePrivacyPeersController(context: AccountContext, title: Stri
         previousPeers = peers
         
         let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text(title), leftNavigationButton: nil, rightNavigationButton: rightNavigationButton, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back), animateChanges: true)
-        let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: selectivePrivacyPeersControllerEntries(presentationData: presentationData, state: state, peers: peers, footer: footer), style: .blocks, emptyStateItem: nil, animateChanges: previous != nil && previous!.count >= peers.count)
+        let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: selectivePrivacyPeersControllerEntries(presentationData: presentationData, state: state, peers: peers, footer: footer, accountId: context.account.id.int64), style: .blocks, emptyStateItem: nil, animateChanges: previous != nil && previous!.count >= peers.count)
         
         return (controllerState, (listState, arguments))
     }

@@ -20,8 +20,37 @@ import SavedMessagesScreen
 import WallpaperGalleryScreen
 import ChatMessageNotificationItem
 import FaceScanScreen
+import SGHiddenChats // MARK: Swiftgram — hidden chats central gate (audit deep-06 D1)
 
 public func navigateToChatControllerImpl(_ params: NavigateToChatControllerParams) {
+    // MARK: Swiftgram — hidden chats (audit deep-06 D1): central
+    // fail-closed open gate. Every chat open that funnels through here
+    // (chat list, search, mentions, forwarded-from, deep links, QR,
+    // notification/widget entry via navigateToChat) must pass the
+    // hidden-chats passcode when the target peer is hidden and the
+    // session is locked, or carries the per-chat lock flag. The
+    // reveal flow (long-press Settings + PIN → hidden list) has an
+    // unlocked session and proceeds immediately; Saved Messages and
+    // normal chats are unaffected. A reply-thread target also gates
+    // on its thread id: for Saved-Messages topics and monoforum
+    // sub-chats the thread id is the packed sub-peer id (for forum
+    // topics it is a small message id, which cannot collide with a
+    // packed peer id in the hidden set).
+    var gatedPeerIdValues = [params.chatLocation.peerId.toInt64()]
+    if let threadId = params.chatLocation.threadId {
+        gatedPeerIdValues.append(threadId)
+    }
+    HiddenChatOpenGate.gateOpen(
+        peerIdValues: gatedPeerIdValues,
+        accountId: params.context.account.id.int64,
+        accountPeerIdValue: params.context.account.peerId.toInt64(),
+        presenter: params.navigationController.viewControllers.last
+    ) {
+        navigateToChatControllerImplUngated(params)
+    }
+}
+
+private func navigateToChatControllerImplUngated(_ params: NavigateToChatControllerParams) {
     if case let .peer(peer) = params.chatLocation {
         let _ = params.context.engine.peers.ensurePeerIsLocallyAvailable(peer: peer).startStandalone()
     }
@@ -490,6 +519,17 @@ public func navigateToForumThreadImpl(context: AccountContext, peerId: EnginePee
 }
 
 public func chatControllerForForumThreadImpl(context: AccountContext, peerId: EnginePeer.Id, threadId: Int64, initialTextInputState: ChatTextInputState? = nil) -> Signal<ChatController, NoError> {
+    // MARK: Swiftgram — hidden chats (audit deep-06 D1): this factory
+    // hands a ready chat controller to callers that push it directly
+    // (share-to-topic, previews), bypassing navigateToChatController.
+    // Synchronous signal factory, so refuse (complete with no
+    // controller) while the forum/monoforum peer or the sub-peer
+    // thread is hidden/locked and the session is locked.
+    if HiddenChatOpenGate.isBlocked(peerIdValues: [peerId.toInt64(), threadId],
+                                    accountId: context.account.id.int64,
+                                    accountPeerIdValue: context.account.peerId.toInt64()) {
+        return .complete()
+    }
     return context.engine.data.get(
         TelegramEngine.EngineData.Item.Peer.Peer(id: peerId)
     )
@@ -539,7 +579,17 @@ public func chatControllerForForumThreadImpl(context: AccountContext, peerId: En
 }
 
 public func navigateToForumChannelImpl(context: AccountContext, peerId: EnginePeer.Id, navigationController: NavigationController) {
-    let controller = ChatListControllerImpl(context: context, location: .forum(peerId: peerId), controlsHistoryPreload: false, enableDebugActions: false)
-    controller.navigationPresentation = .master
-    navigationController.pushViewController(controller)
+    // MARK: Swiftgram — hidden chats (audit deep-06 D1): the forum
+    // topic list names the forum and its topics, so it is gated like
+    // opening the chat itself.
+    HiddenChatOpenGate.gateOpen(
+        peerIdValue: peerId.toInt64(),
+        accountId: context.account.id.int64,
+        accountPeerIdValue: context.account.peerId.toInt64(),
+        presenter: navigationController.viewControllers.last
+    ) {
+        let controller = ChatListControllerImpl(context: context, location: .forum(peerId: peerId), controlsHistoryPreload: false, enableDebugActions: false)
+        controller.navigationPresentation = .master
+        navigationController.pushViewController(controller)
+    }
 }

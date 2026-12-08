@@ -23,7 +23,9 @@ func _internal_markAllChatsAsRead(postbox: Postbox, network: Network, stateManag
         return .single(nil)
     }
     |> mapToSignal { result -> Signal<Void, NoError> in
-        guard let result = result else {
+        // Audit 03 #7: re-check after the async round-trip — enabling
+        // ghost meanwhile must stop the readHistory sends below.
+        guard GhostReadGate.shouldMarkRead(), let result = result else {
             return .complete()
         }
         

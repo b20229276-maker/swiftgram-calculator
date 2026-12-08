@@ -1,3 +1,4 @@
+import SGHiddenChats // MARK: Swiftgram — per-chat lock gate (H7)
 import SGSimpleSettings // MARK: Swiftgram
 import Foundation
 import UIKit
@@ -189,7 +190,7 @@ public class ContactsController: ViewController {
         |> take(1)
         |> map { _ -> Bool in true })
         
-        let openPeer: (ContactListPeer, Bool) -> Void = { [weak self] peer, fromSearch in
+        let openPeerImpl: (ContactListPeer, Bool) -> Void = { [weak self] peer, fromSearch in
             if let strongSelf = self {
                 switch peer {
                     case let .peer(peer, _, _):
@@ -231,6 +232,20 @@ public class ContactsController: ViewController {
             }
         }
         
+        // Audit 19-H7: opening a locked chat from Contacts (list or
+        // search) requires the passcode, same as the chat list.
+        let openPeer: (ContactListPeer, Bool) -> Void = { [weak self] peer, fromSearch in
+            guard let self else {
+                return
+            }
+            if case let .peer(enginePeer, _, _) = peer {
+                HiddenChatLockGate.gateOpen(peerIdValue: enginePeer.id.toInt64(), accountId: self.context.account.id.int64, presenter: self) {
+                    openPeerImpl(peer, fromSearch)
+                }
+            } else {
+                openPeerImpl(peer, fromSearch)
+            }
+        }
         self.contactsNode.requestDeactivateSearch = { [weak self] in
             self?.deactivateSearch(animated: true)
         }

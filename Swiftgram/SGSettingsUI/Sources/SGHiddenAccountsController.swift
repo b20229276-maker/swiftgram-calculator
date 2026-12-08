@@ -7,6 +7,7 @@ import TelegramPresentationData
 import TelegramUIPreferences
 import AccountContext
 import SGHiddenAccounts
+import SGHiddenChats
 
 // MARK: - Hidden-accounts management screen (Worker 3 settings rows, H2)
 //
@@ -16,11 +17,13 @@ import SGHiddenAccounts
 // (APPLY_W4_W15_REPORT §1.4 ship-blocker, w10-report §5 item 9).
 //
 // Opened from the Swiftgram settings hub ("Hidden Accounts" disclosure).
-// The hub gates opening behind the hidden-chats passcode when one is set
-// (W10 §3.6: Show must be gated behind the hidden-chats passcode), so
-// this screen itself performs no authentication — it only lists and
-// unhides. When no passcode is set there is nothing to gate with and the
-// screen opens directly.
+// Audit 09 B3: this screen now gates ITSELF (safe by construction for
+// any presenter) — when a hidden-chats passcode is set and the session
+// is locked it lists nothing and prompts; dismissing the screen or
+// backgrounding the app re-locks the session (`lockSession()` had zero
+// callers, so one unlock used to open this screen for the rest of the
+// process lifetime). When no passcode is set there is nothing to gate
+// with and the screen opens directly, with a warning footer.
 //
 // Rows are the currently-hidden accounts only (the current account is
 // never listed: it can never be hidden, and a stale store entry naming
@@ -43,7 +46,9 @@ public final class SGHiddenAccountsController: UITableViewController {
     private var rows: [(accountId: Int64, accountContext: AccountContext)] = []
     private var titleCache: [Int64: String] = [:]
     private let disposable = MetaDisposable()
+    private let recordsDisposable = MetaDisposable()
     private let titleDisposables = DisposableDict<Int64>()
+    private var isPrompting = false
 
     public init(context: AccountContext) {
         self.context = context
@@ -61,6 +66,7 @@ public final class SGHiddenAccountsController: UITableViewController {
 
     deinit {
         self.disposable.dispose()
+        self.recordsDisposable.dispose()
         self.titleDisposables.dispose()
         NotificationCenter.default.removeObserver(self)
     }
@@ -75,7 +81,79 @@ public final class SGHiddenAccountsController: UITableViewController {
             self, selector: #selector(self.hiddenAccountsDidChange),
             name: SGHiddenAccounts.didChangeNotification, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(self.appDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(self.appWillEnterForeground),
+            name: UIApplication.willEnterForegroundNotification, object: nil
+        )
         self.reload()
+    }
+
+    override public func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        self.gateIfNeeded()
+    }
+
+    override public func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        // Audit 09 B3: leaving this screen re-locks the hidden session,
+        // so the next open prompts again instead of inheriting an
+        // unlock from earlier in the process lifetime.
+        if self.isBeingDismissed || self.navigationController?.isBeingDismissed == true || self.isMovingFromParent {
+            HiddenChatPasscodeManager.shared.lockSession()
+            self.rows = []
+            self.titleCache = [:]
+        }
+    }
+
+    @objc private func appDidEnterBackground() {
+        // Audit 09 B3: backgrounding re-locks and clears the list, so
+        // the app-switcher snapshot / next foreground cannot show
+        // hidden account names without the passcode.
+        HiddenChatPasscodeManager.shared.lockSession()
+        self.rows = []
+        self.titleCache = [:]
+        if self.isViewLoaded {
+            self.tableView.reloadData()
+        }
+    }
+
+    @objc private func appWillEnterForeground() {
+        if self.isViewLoaded && self.view.window != nil {
+            self.gateIfNeeded()
+        }
+    }
+
+    /// True when the list may be shown: no passcode set, or the
+    /// passcode session is currently unlocked.
+    private var mayReveal: Bool {
+        let manager = HiddenChatPasscodeManager.shared
+        return !manager.hasPasscode || manager.isSessionUnlocked
+    }
+
+    private func gateIfNeeded() {
+        guard !self.mayReveal, !self.isPrompting, self.presentedViewController == nil else {
+            if self.mayReveal {
+                self.reload()
+            }
+            return
+        }
+        self.isPrompting = true
+        let prompt = HiddenChatPasscodePromptViewController(manager: .shared, title: SGHiddenAccountStrings.hiddenAccounts) { [weak self] result in
+            guard let self else {
+                return
+            }
+            self.isPrompting = false
+            if result == .authenticated {
+                self.reload()
+            } else {
+                self.dismiss(animated: true)
+            }
+        }
+        self.present(prompt, animated: true)
     }
 
     @objc private func donePressed() {
@@ -87,6 +165,22 @@ public final class SGHiddenAccountsController: UITableViewController {
     }
 
     private func reload() {
+        guard self.mayReveal else {
+            self.rows = []
+            self.titleCache = [:]
+            if self.isViewLoaded {
+                self.tableView.reloadData()
+            }
+            return
+        }
+        // Audit 09 B7: prune stale hidden/muted ids against ALL account
+        // records (including logged-out ones) so the settings count
+        // and this list cannot disagree forever.
+        self.recordsDisposable.set((self.context.sharedContext.accountManager.accountRecords()
+        |> take(1)
+        |> deliverOnMainQueue).start(next: { view in
+            SGHiddenAccounts.shared.pruneStaleIds(liveAccountRecordIds: Set(view.records.map { $0.id.int64 }))
+        }))
         let currentAccountId = self.context.account.id.int64
         self.disposable.set((self.context.sharedContext.activeAccountContexts
         |> take(1)
@@ -98,6 +192,10 @@ public final class SGHiddenAccountsController: UITableViewController {
             self.rows = accounts
                 .filter { hidden.contains($0.0.int64) && $0.0.int64 != currentAccountId }
                 .map { (accountId: $0.0.int64, accountContext: $0.1) }
+            // Drop cached titles for accounts no longer listed (renamed
+            // / unhidden accounts must not show stale names).
+            let listedIds = Set(self.rows.map(\.accountId))
+            self.titleCache = self.titleCache.filter { listedIds.contains($0.key) }
             self.tableView.reloadData()
             for row in self.rows where self.titleCache[row.accountId] == nil {
                 self.resolveTitle(for: row)
@@ -151,6 +249,11 @@ public final class SGHiddenAccountsController: UITableViewController {
     }
 
     override public func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
+        // Audit 09 B3(3): with no passcode this screen is ungated —
+        // say so instead of implying protection that does not exist.
+        if !HiddenChatPasscodeManager.shared.hasPasscode {
+            return "No hidden-chats passcode is set, so anyone holding the unlocked phone can show hidden accounts. Set a passcode in Swiftgram settings to protect this screen."
+        }
         guard !self.rows.isEmpty else {
             return nil
         }

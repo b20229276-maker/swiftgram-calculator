@@ -121,12 +121,16 @@ private enum SGBoolSetting: String {
     case tabBarSearchEnabled
     case videoControlsInFooter
     case combinedMediaViewer
-    case hideAccountInNotifications
+    // Audit D10-02: rows for the unified folder-tabs / Pro Forward keys
+    // (only behaviours that actually render; see entries below).
+    case folderTabsHideTabs
+    case folderTabsShowOnBottom
+    case proForwardHideNamesDefault
+    // Audit D10-06 (H5): opt-in, default off.
+    case showHiddenChatsInShareList
 }
 
 private enum SGOneFromManySetting: String {
-    case nyStyle
-    case bottomTabStyle
     case downloadSpeedBoost
     case allChatsTitleLengthOverride
 //    case allChatsFolderPositionOverride
@@ -171,7 +175,7 @@ private struct SGSettingsControllerState: Equatable {
 
 private typealias SGControllerEntry = SGItemListUIEntry<SGControllerSection, SGBoolSetting, SGSliderSetting, SGOneFromManySetting, SGDisclosureLink, AnyHashable>
 
-private func SGControllerEntries(presentationData: PresentationData, callListSettings: CallListSettings, experimentalUISettings: ExperimentalUISettings, appConfiguration: AppConfiguration, nameColors: PeerNameColors, state: SGSettingsControllerState) -> [SGControllerEntry] {
+private func SGControllerEntries(presentationData: PresentationData, callListSettings: CallListSettings, experimentalUISettings: ExperimentalUISettings, appConfiguration: AppConfiguration, nameColors: PeerNameColors, state: SGSettingsControllerState, accountId: Int64) -> [SGControllerEntry] {
     
     let lang = presentationData.strings.baseLanguageCode
     let strings = presentationData.strings
@@ -190,7 +194,7 @@ private func SGControllerEntries(presentationData: PresentationData, callListSet
         // entries.append(.oneFromManySelector(id: id.count, section: .trending, settingName: .nyStyle, text: i18n("Settings.NY.Style", lang), value: i18n("Settings.NY.Style.\(SGSimpleSettings.shared.nyStyle)", lang), enabled: true))
         entries.append(.notice(id: id.count, section: .trending, text: i18n("Settings.NY.Notice", lang)))
     } else {
-        id.increment(3)
+        id.increment(4)
     }
     
     if appConfiguration.sgWebSettings.global.canEditSettings {
@@ -218,6 +222,14 @@ private func SGControllerEntries(presentationData: PresentationData, callListSet
     entries.append(.oneFromManySelector(id: id.count, section: .folders, settingName: .allChatsTitleLengthOverride, text: i18n("Settings.Folders.AllChatsTitle", lang), value: i18n("Settings.Folders.AllChatsTitle.\(SGSimpleSettings.shared.allChatsTitleLengthOverride)", lang), enabled: true))
     entries.append(.toggle(id: id.count, section: .folders, settingName: .rememberLastFolder, value: SGSimpleSettings.shared.rememberLastFolder, text: i18n("Settings.Folders.RememberLast", lang), enabled: true))
     entries.append(.notice(id: id.count, section: .folders, text: i18n("Settings.Folders.RememberLast.Notice", lang)))
+    // Folder Tabs (Android "Tabs Settings", audit D10-02): only the two
+    // behaviours the chat list actually renders get rows — Hide Tabs and
+    // Show Tabs on Bottom. Style/height/swipe/hide-on-scroll/merge are
+    // model-only (D10-12) and must NOT get dead toggles. Both write the
+    // unified SGSimpleSettings keys the chat list reads.
+    entries.append(.toggle(id: id.count, section: .folders, settingName: .folderTabsHideTabs, value: SGSimpleSettings.shared.folderTabsHideTabs, text: i18n("Settings.FolderTabs.HideTabs", lang), enabled: true))
+    entries.append(.toggle(id: id.count, section: .folders, settingName: .folderTabsShowOnBottom, value: SGSimpleSettings.shared.folderTabsShowOnBottom, text: i18n("Settings.FolderTabs.ShowOnBottom", lang), enabled: true))
+    entries.append(.notice(id: id.count, section: .folders, text: i18n("Settings.FolderTabs.Notice", lang)))
     
     entries.append(.header(id: id.count, section: .chatList, text: i18n("Settings.ChatList.Header", lang), badge: nil))
     entries.append(.toggle(id: id.count, section: .chatList, settingName: .compactChatList, value: SGSimpleSettings.shared.compactChatList, text: i18n("Settings.CompactChatList", lang), enabled: true))
@@ -240,16 +252,12 @@ private func SGControllerEntries(presentationData: PresentationData, callListSet
     entries.append(.toggle(id: id.count, section: .stories, settingName: .disableSwipeToRecordStory, value: SGSimpleSettings.shared.disableSwipeToRecordStory, text: i18n("Settings.Stories.DisableSwipeToRecord", lang), enabled: true))
     entries.append(.toggle(id: id.count, section: .stories, settingName: .warnOnStoriesOpen, value: SGSimpleSettings.shared.warnOnStoriesOpen, text: i18n("Settings.Stories.WarnBeforeView", lang), enabled: true))
     entries.append(.toggle(id: id.count, section: .stories, settingName: .showRepostToStory, value: SGSimpleSettings.shared.showRepostToStoryV2, text: strings.Share_RepostToStory.replacingOccurrences(of: "\n", with: " "), enabled: true))
-    if SGSimpleSettings.shared.canUseStealthMode {
-        entries.append(.toggle(id: id.count, section: .stories, settingName: .storyStealthMode, value: SGSimpleSettings.shared.storyStealthMode, text: strings.Story_StealthMode_Title, enabled: true))
-        entries.append(.notice(id: id.count, section: .stories, text: strings.Story_StealthMode_ControlText))
-    } else {
-        id.increment(2)
-    }
+    // Story stealth lives only in the Ghost section below (audit
+    // D10-16: one row, not two for the same setting).
 
     // Ghost Mode (Android TurboTel/KRGram port, G1–G4). Placed right after the
-    // Stories section, whose story-stealth row is also shown here so all
-    // stealth behaviour lives in one place. No gating logic here — Workers 4–6
+    // Stories section; the single story-stealth row lives here so all
+    // stealth behaviour is in one place. No gating logic here — Workers 4–6
     // read SGSimpleSettings.ghost* / isGhost*Active and gate the MTProto calls.
     entries.append(.header(id: id.count, section: .ghost, text: i18n("Settings.GhostMode.Header", lang), badge: nil))
     entries.append(.toggle(id: id.count, section: .ghost, settingName: .ghostModeEnabled, value: SGSimpleSettings.shared.ghostModeEnabled, text: i18n("Settings.GhostMode.Enabled", lang), enabled: true))
@@ -261,13 +269,14 @@ private func SGControllerEntries(presentationData: PresentationData, callListSet
     entries.append(.toggle(id: id.count, section: .ghost, settingName: .ghostHideTyping, value: SGSimpleSettings.shared.ghostHideTyping, text: i18n("Settings.GhostMode.HideTyping", lang), enabled: SGSimpleSettings.shared.ghostModeEnabled))
     entries.append(.notice(id: id.count, section: .ghost, text: i18n("Settings.GhostMode.HideTyping.Notice", lang)))
     if SGSimpleSettings.shared.canUseStealthMode {
-        // Same setting as the Stories-section row above (one setting, shown in
-        // both places); setBoolValue triggers a rebuild so the two rows stay
-        // in sync. No new setting is created here.
+        // The single story-stealth row (D10-16). It works with Ghost
+        // Mode off; availability is server-granted (Premium-adjacent),
+        // which the notice below states when it is not granted.
         entries.append(.toggle(id: id.count, section: .ghost, settingName: .storyStealthMode, value: SGSimpleSettings.shared.storyStealthMode, text: strings.Story_StealthMode_Title, enabled: true))
         entries.append(.notice(id: id.count, section: .ghost, text: strings.Story_StealthMode_ControlText))
     } else {
-        id.increment(2)
+        entries.append(.notice(id: id.count, section: .ghost, text: i18n("Settings.GhostMode.StoryStealth.Unavailable", lang)))
+        id.increment(1)
     }
 
     // Hide Next Views (G6) — local 25-minute story-view window. Coordinator
@@ -279,13 +288,13 @@ private func SGControllerEntries(presentationData: PresentationData, callListSet
     // shows the remaining time, refreshed when the section rebuilds);
     // toggling off cancels the window. No new SGSimpleSettings key — the
     // timer state lives in SGStoryStealth's own UserDefaults key.
-    let hideNextViewsText: String
-    if let remaining = SGStoryStealthTimer.hideNextViewsRemaining() {
-        let remainingText = String(format: "%d:%02d", Int(remaining) / 60, Int(remaining) % 60)
-        hideNextViewsText = i18n("Settings.GhostMode.HideNextViews.Remaining", lang, remainingText)
-    } else {
-        hideNextViewsText = i18n("Settings.GhostMode.HideNextViews", lang)
-    }
+    // No countdown in the label: it went stale until the next rebuild
+    // (audit D10-16); the notice states the 25-minute window.
+    let hideNextViewsText = i18n("Settings.GhostMode.HideNextViews", lang)
+    // D9-03: server-executed sends (scheduled / business greeting-away /
+    // connected bot) cannot be gated at send time — disclose them in the
+    // ghost section itself, not only in the activation alert below.
+    entries.append(.notice(id: id.count, section: .ghost, text: i18n("Settings.GhostMode.ServerSends.Notice", lang)))
     entries.append(.toggle(id: id.count, section: .ghost, settingName: .hideNextViews, value: SGSimpleSettings.shared.ghostModeEnabled && SGStoryStealthTimer.isHideNextViewsActive(), text: hideNextViewsText, enabled: SGSimpleSettings.shared.ghostModeEnabled))
     entries.append(.notice(id: id.count, section: .ghost, text: i18n("Settings.GhostMode.HideNextViews.Notice", lang)))
 
@@ -313,7 +322,7 @@ private func SGControllerEntries(presentationData: PresentationData, callListSet
     entries.append(.notice(id: id.count, section: .voiceMessages, text: i18n("Settings.forceBuiltInMic.Notice", lang)))
 
     entries.append(.header(id: id.count, section: .calls, text: strings.Calls_TabTitle.uppercased(), badge: nil))
-    entries.append(.toggle(id: id.count, section: .calls, settingName: .enableVoipTcp, value: experimentalUISettings.enableVoipTcp, text: "Force TCP", enabled: true))
+    entries.append(.toggle(id: id.count, section: .calls, settingName: .enableVoipTcp, value: experimentalUISettings.enableVoipTcp, text: i18n("Settings.ForceTCP", lang), enabled: true))
     entries.append(.notice(id: id.count, section: .calls, text: "Common.KnowWhatYouDo".i18n(lang)))
     
     entries.append(.header(id: id.count, section: .photo, text: strings.NetworkUsageSettings_MediaImageDataSection, badge: nil))
@@ -343,7 +352,13 @@ private func SGControllerEntries(presentationData: PresentationData, callListSet
     entries.append(.toggle(id: id.count, section: .contextMenu, settingName: .contextShowPin, value: SGSimpleSettings.shared.contextShowPin, text: strings.Conversation_Pin, enabled: true))
     entries.append(.toggle(id: id.count, section: .contextMenu, settingName: .contextShowSaveMedia, value: SGSimpleSettings.shared.contextShowSaveMedia, text: strings.Conversation_SaveToFiles, enabled: true))
     entries.append(.toggle(id: id.count, section: .contextMenu, settingName: .contextShowMessageReplies, value: SGSimpleSettings.shared.contextShowMessageReplies, text: strings.Conversation_ContextViewThread, enabled: true))
-    entries.append(.toggle(id: id.count, section: .contextMenu, settingName: .contextShowJson, value: SGSimpleSettings.shared.contextShowJson, text: "JSON", enabled: true))
+    entries.append(.toggle(id: id.count, section: .contextMenu, settingName: .contextShowJson, value: SGSimpleSettings.shared.contextShowJson, text: i18n("ContextMenu.Json", lang), enabled: true))
+    // Pro Forward (audit D10-02): hide-names-default is the behaviour
+    // that renders today. Direct-forward button/confirm rows are NOT
+    // added — Direct Forward has no caller yet (D10-04), so those
+    // toggles would be dead.
+    entries.append(.toggle(id: id.count, section: .contextMenu, settingName: .proForwardHideNamesDefault, value: SGSimpleSettings.shared.proForwardHideNamesDefault, text: i18n("Settings.ProForward.HideNamesDefault", lang), enabled: true))
+    entries.append(.notice(id: id.count, section: .contextMenu, text: i18n("Settings.ProForward.HideNamesDefault.Notice", lang)))
     /* entries.append(.toggle(id: id.count, section: .contextMenu, settingName: .contextShowRestrict, value: SGSimpleSettings.shared.contextShowRestrict, text: strings.Conversation_ContextMenuBan)) */
     
     entries.append(.header(id: id.count, section: .accountColors, text: i18n("Settings.CustomColors.Header", lang), badge: nil))
@@ -364,8 +379,9 @@ private func SGControllerEntries(presentationData: PresentationData, callListSet
 //    ))
     
     if accountColorSaturation == 0 {
-        id.increment(100)
+        id.increment(200)
         entries.append(.peerColorDisclosurePreview(id: id.count, section: .accountColors, name: "\(strings.UserInfo_FirstNamePlaceholder) \(strings.UserInfo_LastNamePlaceholder)", color:         presentationData.theme.chat.message.incoming.accentTextColor))
+        id.increment(2)
     } else {
         id.increment(200)
         for index in nameColors.displayOrder.prefix(3) {
@@ -404,7 +420,9 @@ private func SGControllerEntries(presentationData: PresentationData, callListSet
     entries.append(.notice(id: id.count, section: .other, text: i18n("Settings.DefaultEmojisFirst.Notice", lang)))
     entries.append(.toggle(id: id.count, section: .other, settingName: .hidePhoneInSettings, value: SGSimpleSettings.shared.hidePhoneInSettings, text: i18n("Settings.HidePhoneInSettingsUI", lang), enabled: true))
     entries.append(.notice(id: id.count, section: .other, text: i18n("Settings.HidePhoneInSettingsUI.Notice", lang)))
-    entries.append(.toggle(id: id.count, section: .other, settingName: .hideAccountInNotifications, value: SGSimpleSettings.shared.hideAccountInNotifications, text: i18n("Settings.HideAccountInNotifications", lang), enabled: true))
+    // No notification toggle here: notifications are permanently
+    // disabled, so hideAccountInNotifications could never take effect
+    // (audit D10-03 B2). The stored key is kept for backup compat only.
 
     entries.append(.header(id: id.count, section: .backupRestore, text: i18n("Settings.BackupRestore", lang), badge: nil))
     entries.append(.disclosure(id: id.count, section: .backupRestore, link: .backupRestore, text: i18n("Settings.BackupRestore", lang)))
@@ -427,10 +445,15 @@ private func SGControllerEntries(presentationData: PresentationData, callListSet
     } else {
         entries.append(.action(id: id.count, section: .hidden, actionType: SGHiddenSettingsAction.setHiddenChatsPasscode as AnyHashable, text: i18n("Settings.Hidden.ChatsPasscode", lang), kind: .generic))
         entries.append(.notice(id: id.count, section: .hidden, text: i18n("Settings.Hidden.ChatsPasscode.NotSet", lang)))
+        id.increment(1)
     }
     entries.append(.disclosure(id: id.count, section: .hidden, link: .hiddenAccounts, text: i18n("Settings.Hidden.Accounts", lang)))
     let hiddenAccountCount = SGHiddenAccounts.shared.hiddenAccountIds.count
     entries.append(.notice(id: id.count, section: .hidden, text: hiddenAccountCount == 0 ? i18n("Settings.Hidden.Accounts.None", lang) : i18n("Settings.Hidden.Accounts.Count", lang, "\(hiddenAccountCount)")))
+    // H5 opt-in (audit D10-06): default off — hidden chats stay out of
+    // the share/forward list unless the user explicitly allows them.
+    entries.append(.toggle(id: id.count, section: .hidden, settingName: .showHiddenChatsInShareList, value: HiddenChatFilter.showHiddenChatsInShareList(accountId: accountId), text: i18n("Settings.Hidden.ShowInShareList", lang), enabled: true))
+    entries.append(.notice(id: id.count, section: .hidden, text: i18n("Settings.Hidden.ShowInShareList.Notice", lang)))
     entries.append(.notice(id: id.count, section: .hidden, text: i18n("Settings.Hidden.Notice", lang)))
 
     return filterSGItemListUIEntrires(entries: entries, by: state.searchQuery)
@@ -463,6 +486,20 @@ public func sgSettingsController(context: AccountContext/*, focusOnItemTag: Int?
 //    }
     
     let simplePromise = ValuePromise(true, ignoreRepeated: false)
+
+    // D9-03 ghost-activation checklist: scheduled messages, business
+    // greeting/away messages and a connected business bot are executed by
+    // Telegram's servers, so no client-side gate can intercept them at fire
+    // time. Warn at activation time (master toggle, or hide-online turned
+    // on while master is on — the away message fires precisely when the
+    // account looks offline). The same copy is always visible as a notice
+    // in the ghost section. This does not cancel/pause anything by itself.
+    let presentGhostServerSendWarning: () -> Void = {
+        let lang = context.sharedContext.currentPresentationData.with { $0 }.strings.baseLanguageCode
+        let alert = UIAlertController(title: i18n("Settings.GhostMode.ServerSends.Title", lang), message: i18n("Settings.GhostMode.ServerSends.Notice", lang), preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        presentUIKitControllerImpl?(alert)
+    }
     
     let arguments = SGItemListArguments<SGBoolSetting, SGSliderSetting, SGOneFromManySetting, SGDisclosureLink, AnyHashable>(
         context: context,
@@ -526,10 +563,16 @@ public func sgSettingsController(context: AccountContext/*, focusOnItemTag: Int?
         case .ghostModeEnabled:
             SGSimpleSettings.shared.ghostModeEnabled = value
             simplePromise.set(true) // Trigger update for 'enabled' field of the sub-toggles
+            if value {
+                presentGhostServerSendWarning() // D9-03 activation checklist
+            }
         case .ghostSecretlyRead:
             SGSimpleSettings.shared.ghostSecretlyRead = value
         case .ghostHideOnlineStatus:
             SGSimpleSettings.shared.ghostHideOnlineStatus = value
+            if value && SGSimpleSettings.shared.ghostModeEnabled {
+                presentGhostServerSendWarning() // D9-03: away/greeting/bot can still fire while "offline"
+            }
         case .ghostHideTyping:
             SGSimpleSettings.shared.ghostHideTyping = value
         case .hideNextViews:
@@ -656,9 +699,14 @@ public func sgSettingsController(context: AccountContext/*, focusOnItemTag: Int?
             SGSimpleSettings.shared.combinedMediaViewer = value
         case .videoControlsInFooter:
             SGSimpleSettings.shared.videoControlsInFooter = value
-        case .hideAccountInNotifications:
-            SGSimpleSettings.shared.hideAccountInNotifications = value
-            SGSimpleSettings.shared.synchronizeShared()
+        case .folderTabsHideTabs:
+            SGSimpleSettings.shared.folderTabsHideTabs = value
+        case .folderTabsShowOnBottom:
+            SGSimpleSettings.shared.folderTabsShowOnBottom = value
+        case .proForwardHideNamesDefault:
+            SGSimpleSettings.shared.proForwardHideNamesDefault = value
+        case .showHiddenChatsInShareList:
+            HiddenChatFilter.setShowHiddenChatsInShareList(value, accountId: context.account.id.int64)
         }
     }, updateSliderValue: { setting, value in
         switch (setting) {
@@ -712,17 +760,6 @@ public func sgSettingsController(context: AccountContext/*, focusOnItemTag: Int?
 
                 for value in SGSimpleSettings.DownloadSpeedBoostValues.allCases {
                     options.append(SGOneFromManyOption(title: i18n("Settings.DownloadsBoost.\(value.rawValue)", presentationData.strings.baseLanguageCode), isSelected: SGSimpleSettings.shared.downloadSpeedBoost == value.rawValue, action: {
-                        setAction(value.rawValue)
-                    }))
-                }
-            case .bottomTabStyle:
-                let setAction: (String) -> Void = { value in
-                    SGSimpleSettings.shared.bottomTabStyle = value
-                    simplePromise.set(true)
-                }
-
-                for value in SGSimpleSettings.BottomTabStyleValues.allCases {
-                    options.append(SGOneFromManyOption(title: i18n("Settings.Folders.BottomTabStyle.\(value.rawValue)", presentationData.strings.baseLanguageCode), isSelected: SGSimpleSettings.shared.bottomTabStyle == value.rawValue, action: {
                         setAction(value.rawValue)
                     }))
                 }
@@ -792,19 +829,8 @@ public func sgSettingsController(context: AccountContext/*, focusOnItemTag: Int?
                         setAction(value.rawValue)
                     }))
                 }
-            case .nyStyle:
-                let setAction: (String) -> Void = { value in
-                    SGSimpleSettings.shared.nyStyle = value
-                    simplePromise.set(true)
-                }
-
-                for value in SGSimpleSettings.NYStyle.allCases {
-                    options.append(SGOneFromManyOption(title: i18n("Settings.NY.Style.\(value.rawValue)", presentationData.strings.baseLanguageCode), isSelected: SGSimpleSettings.shared.nyStyle == value.rawValue, action: {
-                        setAction(value.rawValue)
-                    }))
-                }
         }
-        
+
         presentOneFromManyImpl?(setting, options)
     }, openDisclosureLink: { [weak context] link in
         guard let context else {
@@ -893,11 +919,11 @@ public func sgSettingsController(context: AccountContext/*, focusOnItemTag: Int?
                 do {
                     try manager.removePasscodeAfterAuthentication(store: store)
                 } catch {
-                    // The session expired between the prompt and the
-                    // call (background/lock). The passcode is still set,
-                    // so the rows are unchanged and the user can retry.
-                    // No alert is presented here: the hub has no
-                    // UIKit alert path that does not need a new import.
+                    // Surface the failure (audit 08-F12): passcode and
+                    // hidden lists are unchanged; user can retry.
+                    let alert = UIAlertController(title: "Could Not Remove", message: "The passcode was not removed. Try again.", preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "OK", style: .default))
+                    presentUIKitControllerImpl?(alert)
                 }
                 refreshRows()
             }
@@ -934,9 +960,9 @@ public func sgSettingsController(context: AccountContext/*, focusOnItemTag: Int?
         let callListSettings: CallListSettings = sharedData.entries[ApplicationSpecificSharedDataKeys.callListSettings]?.get(CallListSettings.self) ?? CallListSettings.defaultSettings
         let experimentalUISettings: ExperimentalUISettings = sharedData.entries[ApplicationSpecificSharedDataKeys.experimentalUISettings]?.get(ExperimentalUISettings.self) ?? ExperimentalUISettings.defaultSettings
         
-        let entries = SGControllerEntries(presentationData: presentationData, callListSettings: callListSettings, experimentalUISettings: experimentalUISettings, appConfiguration: appConfiguration, nameColors: PeerNameColors.with(availableReplyColors: availableReplyColors, availableProfileColors: availableProfileColors), state: state)
+        let entries = SGControllerEntries(presentationData: presentationData, callListSettings: callListSettings, experimentalUISettings: experimentalUISettings, appConfiguration: appConfiguration, nameColors: PeerNameColors.with(availableReplyColors: availableReplyColors, availableProfileColors: availableProfileColors), state: state, accountId: context.account.id.int64)
         
-        let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text("Swiftgram"), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
+        let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text(presentationData.strings.Settings_Title), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
         
         // TODO(swiftgram): focusOnItemTag support
         /* var index = 0

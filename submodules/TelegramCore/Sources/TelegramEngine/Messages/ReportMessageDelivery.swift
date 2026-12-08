@@ -1,9 +1,19 @@
+import SGGhostRead // MARK: Swiftgram — Ghost Mode secretly-read (D9-12 delivery report)
 import Foundation
 import Postbox
 import SwiftSignalKit
 internal import TelegramApi
 
 public func _internal_reportMessageDelivery(postbox: Postbox, network: Network, messageIds: [EngineMessage.Id], fromPushNotification: Bool) -> Signal<Bool, NoError> {
+    // D9-12: while secretly-read is on, do not auto-send
+    // reportMessagesDelivery on receipt (main app or push path — this is
+    // the single choke point for both). The Bool result is ignored by
+    // callers; false simply records that nothing was reported. The report
+    // is dropped, not deferred: re-sending it after ghost-off would still
+    // timestamp the ghost-period receipt.
+    guard GhostReadGate.shouldSendMessageContentsRead() else {
+        return .single(false)
+    }
     var signals: [Signal<Void, NoError>] = []
     for (peerId, messageIds) in messagesIdsGroupedByPeerId(messageIds) {
         signals.append(_internal_reportMessageDeliveryByPeerId(postbox: postbox, network: network, peerId: peerId, messageIds: messageIds, fromPushNotification: fromPushNotification))

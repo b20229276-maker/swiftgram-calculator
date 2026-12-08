@@ -76,15 +76,17 @@ public enum SGGhostOnline {
     /// The gate is closed: ghost mode is on AND hide-online is on.
     /// Both must be on — hide-online alone (master off) must not suppress
     /// presence, mirroring Android where G3 is a sub-toggle of G1.
-    /// Read live on every call (the `@UserDefault` properties read
-    /// `UserDefaults` on access), so toggling the setting takes effect
-    /// without relaunch. Defaults to `false` (gate open) until the user
-    /// turns both toggles on.
+    /// Read live on every call from the app-group suite via
+    /// `SGSimpleSettings.liveIsGhostHideOnlineActive`, bypassing the
+    /// `@UserDefault` cache (audit 04-BUG-3 / 17-B1: backup restore and
+    /// other processes write behind that cache). Toggling — or restoring
+    /// a backup — takes effect without relaunch. Defaults to `false`
+    /// (gate open) until the user turns both toggles on.
     public static var isHideOnlineActive: Bool {
         if let overrideForTests {
             return overrideForTests
         }
-        return SGSimpleSettings.shared.isGhostHideOnlineStatusActive
+        return SGSimpleSettings.liveIsGhostHideOnlineActive
     }
 
     /// A signal of `isHideOnlineActive`, emitting the current value first
@@ -96,10 +98,9 @@ public enum SGGhostOnline {
     /// background transition.
     ///
     /// The observer is registered with `object: nil` (not
-    /// `UserDefaults.standard`) on purpose: the ghost flags live in
-    /// `.standard` today, but if they are ever mirrored to the app-group
-    /// suite (gap G-A, see `SGGhostRead/README.md`), the notification for
-    /// that suite must still reach this signal. Spurious wakeups from
+    /// `UserDefaults.standard`) on purpose: the ghost flags live in the
+    /// app-group suite, and the notification for that suite must reach
+    /// this signal. Spurious wakeups from
     /// unrelated defaults changes are harmless — the signal is
     /// `distinctUntilChanged`, so only a real flip of the gate re-emits.
     /// (R2 fix: observing `.standard` only would go silent after a

@@ -1,3 +1,4 @@
+import SGHiddenChats // MARK: Swiftgram — hidden chats folder badge (07-F8)
 import Foundation
 import UIKit
 import Display
@@ -9,6 +10,14 @@ import TelegramUIPreferences
 import TelegramCore
 
 public func chatListFilterItems(context: AccountContext) -> Signal<(Int, [(ChatListFilter, Int, Bool)]), NoError> {
+    // Recompute on hide/unhide (07-F8/F13).
+    return sgHiddenChatsDidChangeSignal()
+    |> mapToSignal { _ -> Signal<(Int, [(ChatListFilter, Int, Bool)]), NoError> in
+        return chatListFilterItemsImpl(context: context)
+    }
+}
+
+private func chatListFilterItemsImpl(context: AccountContext) -> Signal<(Int, [(ChatListFilter, Int, Bool)]), NoError> {
     // A folder never names a secret chat. ChatListFilterPredicate resolves a secret chat's identity
     // to its associated cloud user, so including or excluding the user silently does the same to the
     // secret chat; and a folder can pin one, which ChatListFilterIncludePeers deliberately keeps out
@@ -74,6 +83,10 @@ public func chatListFilterItems(context: AccountContext) -> Signal<(Int, [(ChatL
         // A secret chat carries no notification settings of its own; they live on the cloud user,
         // so its basicPeer view has to be available even when the user is not a folder peer.
         additionalPeerIds.formUnion(userIdBySecretChatId.values)
+        // Audit 07-F8: hidden peers' unread state is needed to subtract
+        // them from folder totals below.
+        let hiddenPeerIds = Set(HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64).map { EnginePeer.Id($0) })
+        additionalPeerIds.formUnion(hiddenPeerIds)
         if !additionalPeerIds.isEmpty {
             for peerId in additionalPeerIds {
                 unreadCountItems.append(.peer(id: peerId, handleThreads: true))
@@ -210,7 +223,7 @@ public func chatListFilterItems(context: AccountContext) -> Signal<(Int, [(ChatL
                             }
                         }
                     }
-                    let correction = chatListFilterBadgeCorrection(data: data, unreadChats: unreadChats, secretChatsByUserId: secretChatsByUserId, userIdBySecretChatId: userIdBySecretChatId)
+                    let correction = chatListFilterBadgeCorrection(data: data, unreadChats: unreadChats, secretChatsByUserId: secretChatsByUserId, userIdBySecretChatId: userIdBySecretChatId, hiddenPeerIds: hiddenPeerIds)
                     count += correction.count
                     unmutedUnreadCount += correction.unmuted
                 }
@@ -309,7 +322,7 @@ func chatListFilterBadgeCategoryTags(_ categories: ChatListFilterPeerCategories)
 /// Two differences come from the totals and stay for chats the folder does not name: a community is counted as a
 /// non-contact while the list files it under groups, and with Exclude Muted the list keeps a muted chat with an unseen
 /// mention, which no total counts.
-func chatListFilterBadgeCorrection(data: ChatListFilterData, unreadChats: [EnginePeer.Id: ChatListFilterBadgeChat], secretChatsByUserId: [EnginePeer.Id: [EnginePeer.Id]], userIdBySecretChatId: [EnginePeer.Id: EnginePeer.Id]) -> (count: Int, unmuted: Int) {
+func chatListFilterBadgeCorrection(data: ChatListFilterData, unreadChats: [EnginePeer.Id: ChatListFilterBadgeChat], secretChatsByUserId: [EnginePeer.Id: [EnginePeer.Id]], userIdBySecretChatId: [EnginePeer.Id: EnginePeer.Id], hiddenPeerIds: Set<EnginePeer.Id> = []) -> (count: Int, unmuted: Int) {
     let tags = chatListFilterBadgeCategoryTags(data.categories)
     let pinnedPeerIds = Set(data.includePeers.pinnedPeers)
     let includePeerIds = Set(data.includePeers.peers).subtracting(pinnedPeerIds)
@@ -334,7 +347,10 @@ func chatListFilterBadgeCorrection(data: ChatListFilterData, unreadChats: [Engin
         
         let identity = userIdBySecretChatId[peerId] ?? peerId
         let isShown: Bool
-        if pinnedPeerIds.contains(peerId) {
+        if hiddenPeerIds.contains(peerId) {
+            // Hidden chats are never shown in a folder (07-F8).
+            isShown = false
+        } else if pinnedPeerIds.contains(peerId) {
             isShown = true
         } else if !isGroupListed || excludePeerIds.contains(identity) {
             isShown = false
@@ -346,6 +362,28 @@ func chatListFilterBadgeCorrection(data: ChatListFilterData, unreadChats: [Engin
         
         count += (isShown ? 1 : 0) - (isCountedByTotals ? 1 : 0)
         unmuted += (isShown && !chat.isMuted ? 1 : 0) - (isCountedByUnmutedTotals ? 1 : 0)
+    }
+    // Hidden chats the folder does not name are still inside the
+    // category totals; subtract what the totals counted (07-F8).
+    let folderPeerIds = Set(chatListFilterBadgePeerIds(data.includePeers.peers + data.includePeers.pinnedPeers + data.excludePeers, secretChatsByUserId: secretChatsByUserId))
+    for peerId in hiddenPeerIds where !folderPeerIds.contains(peerId) {
+        guard let chat = unreadChats[peerId] else {
+            continue
+        }
+        let isGroupListed: Bool
+        switch chat.groupId {
+        case .root:
+            isGroupListed = true
+        case .group:
+            isGroupListed = chat.groupId == Namespaces.PeerGroup.archive && !data.excludeArchived
+        }
+        let isInCategories = isGroupListed && tags.contains(chat.tag)
+        if isInCategories && !(chat.isMuted && data.excludeMuted) {
+            count -= 1
+        }
+        if isInCategories && !chat.isMuted {
+            unmuted -= 1
+        }
     }
     return (count, unmuted)
 }

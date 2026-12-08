@@ -30,7 +30,7 @@ struct PeerInputActivityRecord: Equatable {
 private final class ManagedLocalTypingActivitiesContext {
     private var disposables: [PeerActivitySpace: (PeerInputActivityRecord, MetaDisposable)] = [:]
     
-    func update(activities: [PeerActivitySpace: [(PeerId, PeerInputActivityRecord)]]) -> (start: [(PeerActivitySpace, PeerInputActivityRecord?, MetaDisposable)], dispose: [MetaDisposable]) {
+    func update(activities: [PeerActivitySpace: [(PeerId, PeerInputActivityRecord)]]) -> (start: [(PeerActivitySpace, PeerInputActivityRecord?, MetaDisposable)], dispose: [MetaDisposable], removed: [PeerActivitySpace]) {
         var start: [(PeerActivitySpace, PeerInputActivityRecord?, MetaDisposable)] = []
         var dispose: [MetaDisposable] = []
         
@@ -65,7 +65,7 @@ private final class ManagedLocalTypingActivitiesContext {
             self.disposables.removeValue(forKey: peerId)
         }
         
-        return (start, dispose)
+        return (start, dispose, removePeerIds)
     }
     
     func dispose() {
@@ -79,8 +79,24 @@ private final class ManagedLocalTypingActivitiesContext {
 func managedLocalTypingActivities(activities: Signal<[PeerActivitySpace: [(PeerId, PeerInputActivityRecord)]], NoError>, postbox: Postbox, network: Network, accountPeerId: PeerId) -> Signal<Void, NoError> {
     return Signal { subscriber in
         let context = Atomic(value: ManagedLocalTypingActivitiesContext())
+        // Ghost Mode G4 (audit 05 F2): spaces whose activity was actually
+        // sent (gate was off at start). If hide-typing is enabled
+        // mid-activity, exactly one cancel is sent for such a space —
+        // on its next refresh or on clear, whichever comes first —
+        // instead of leaving the peer seeing "typing…" until server
+        // expiry. A space never sent gets no cancel (an untracked cancel
+        // is itself a setTyping to a peer who saw nothing).
+        let sentSpaces = Atomic<Set<PeerActivitySpace>>(value: Set())
+        func threadId(for space: PeerActivitySpace) -> Int64? {
+            switch space.category {
+            case let .thread(id):
+                return id
+            default:
+                return nil
+            }
+        }
         let disposable = activities.start(next: { activities in
-            let (start, dispose) = context.with { context in
+            let (start, dispose, removed) = context.with { context in
                 return context.update(activities: activities)
             }
             
@@ -88,15 +104,38 @@ func managedLocalTypingActivities(activities: Signal<[PeerActivitySpace: [(PeerI
                 disposable.dispose()
             }
             
-            for (peerId, activity, disposable) in start {
-                var threadId: Int64?
-                switch peerId.category {
-                case let .thread(id):
-                    threadId = id
-                default:
-                    break
+            for space in removed {
+                var wasSent = false
+                let _ = sentSpaces.modify { spaces in
+                    var spaces = spaces
+                    wasSent = spaces.remove(space) != nil
+                    return spaces
                 }
-                disposable.set(requestActivity(postbox: postbox, network: network, accountPeerId: accountPeerId, peerId: peerId.peerId, threadId: threadId, activity: activity?.activity).start())
+                if wasSent && GhostTypingGate.isHideTypingActive {
+                    let _ = requestActivity(postbox: postbox, network: network, accountPeerId: accountPeerId, peerId: space.peerId, threadId: threadId(for: space), activity: nil, isGhostCancel: true).start()
+                }
+            }
+            
+            for (peerId, activity, disposable) in start {
+                if GhostTypingGate.isHideTypingActive {
+                    var wasSent = false
+                    let _ = sentSpaces.modify { spaces in
+                        var spaces = spaces
+                        wasSent = spaces.remove(peerId) != nil
+                        return spaces
+                    }
+                    if wasSent {
+                        disposable.set(requestActivity(postbox: postbox, network: network, accountPeerId: accountPeerId, peerId: peerId.peerId, threadId: threadId(for: peerId), activity: nil, isGhostCancel: true).start())
+                        continue
+                    }
+                } else if activity != nil {
+                    let _ = sentSpaces.modify { spaces in
+                        var spaces = spaces
+                        spaces.insert(peerId)
+                        return spaces
+                    }
+                }
+                disposable.set(requestActivity(postbox: postbox, network: network, accountPeerId: accountPeerId, peerId: peerId.peerId, threadId: threadId(for: peerId), activity: activity?.activity).start())
             }
         })
         return ActionDisposable {
@@ -142,20 +181,29 @@ private func actionFromActivity(_ activity: PeerInputActivity?) -> Api.SendMessa
     }
 }
 
-private func requestActivity(postbox: Postbox, network: Network, accountPeerId: PeerId, peerId: PeerId, threadId: Int64?, activity: PeerInputActivity?) -> Signal<Void, NoError> {
+private func requestActivity(postbox: Postbox, network: Network, accountPeerId: PeerId, peerId: PeerId, threadId: Int64?, activity: PeerInputActivity?, isGhostCancel: Bool = false) -> Signal<Void, NoError> {
     // Ghost Mode — Hide Typing (G4): suppress the network send of every
     // local activity while the gate is on. Local activity records and all
     // local UI are untouched; only the `messages.setTyping` /
     // `messages.setEncryptedTyping` request is skipped. `activity == nil`
-    // is the "cancel" for an activity that was never sent, so it is
-    // suppressed too (nothing to cancel). Single-check form: the policy
+    // is suppressed too, EXCEPT the one tracked cancel for an activity
+    // that was sent before the gate turned on (`isGhostCancel`, audit
+    // 05 F2 — the manager above guarantees it fires at most once per
+    // sent space, and secret chats never receive it: their branch below
+    // requires `.typingText`). Single-check form: the policy
     // today suppresses ALL kinds uniformly (W6 recommendation, agreed by
     // R2); the per-kind `shouldSendActivity(_:)` API is exercised by the
     // P2 call-site patches instead.
-    if GhostTypingGate.isHideTypingActive {
+    if GhostTypingGate.isHideTypingActive && !isGhostCancel {
         return .complete()
     }
     return postbox.transaction { transaction -> Signal<Void, NoError> in
+        // Audit 05 F3: re-check at request time, not only before the
+        // async transaction — enabling hide-typing in between must not
+        // let one last activity out.
+        if GhostTypingGate.isHideTypingActive && !isGhostCancel {
+            return .complete()
+        }
         if let peer = transaction.getPeer(peerId) {
             if peerId == accountPeerId {
                 return .complete()

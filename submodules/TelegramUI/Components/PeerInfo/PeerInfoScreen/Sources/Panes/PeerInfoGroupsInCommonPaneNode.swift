@@ -1,4 +1,5 @@
 import Foundation
+import SGHiddenChats // MARK: Swiftgram — hidden chats (D12)
 import UIKit
 import AsyncDisplayKit
 import Display
@@ -88,10 +89,28 @@ final class PeerInfoGroupsInCommonPaneNode: ASDisplayNode, PeerInfoPaneNode {
 
     var status: Signal<PeerInfoStatusData?, NoError> {
         let presentationData = context.sharedContext.currentPresentationData.with { $0 }
-        return self.groupsInCommonContext.state
-        |> map { state in
+        let accountId = context.account.id.int64
+        let profilePeerId = self.peerId
+        return combineLatest(self.groupsInCommonContext.state, sgHiddenChatsDidChangeSignal())
+        |> map { state, _ in
+            let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: accountId)
+            if hiddenPeerIds.contains(profilePeerId.toInt64()) && !HiddenChatPasscodeManager.shared.isSessionUnlocked {
+                return nil
+            }
             if let count = state.count {
-                return PeerInfoStatusData(text: presentationData.strings.SharedMedia_CommonGroupCount(Int32(count)), isActivity: false, key: .groupsInCommon)
+                let hiddenLoadedCount = state.peers.filter { peer in
+                    if let peer = peer.peer {
+                        return hiddenPeerIds.contains(peer.id.toInt64())
+                    } else {
+                        return false
+                    }
+                }.count
+                let visibleLoadedCount = state.peers.count - hiddenLoadedCount
+                let visibleCount = max(visibleLoadedCount, count - hiddenLoadedCount)
+                if visibleCount == 0 {
+                    return nil
+                }
+                return PeerInfoStatusData(text: presentationData.strings.SharedMedia_CommonGroupCount(Int32(visibleCount)), isActivity: false, key: .groupsInCommon)
             } else {
                 return nil
             }
@@ -140,8 +159,8 @@ final class PeerInfoGroupsInCommonPaneNode: ASDisplayNode, PeerInfoPaneNode {
         self.addSubnode(self.listNode)
         self.view.addSubview(self.listMaskView)
         
-        self.disposable = (groupsInCommonContext.state
-        |> deliverOnMainQueue).startStrict(next: { [weak self] state in
+        self.disposable = (combineLatest(groupsInCommonContext.state, sgHiddenChatsDidChangeSignal())
+        |> deliverOnMainQueue).startStrict(next: { [weak self] state, _ in
             guard let strongSelf = self else {
                 return
             }
@@ -229,9 +248,13 @@ final class PeerInfoGroupsInCommonPaneNode: ASDisplayNode, PeerInfoPaneNode {
     
     private func updatePeers(state: GroupsInCommonState, presentationData: PresentationData) {
         var entries: [GroupsInCommonListEntry] = []
-        for peer in state.peers {
-            if let peer = peer.peer {
-                entries.append(GroupsInCommonListEntry(index: entries.count, peer: EnginePeer(peer)))
+        let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: self.context.account.id.int64)
+        let profileHiddenLocked = hiddenPeerIds.contains(self.peerId.toInt64()) && !HiddenChatPasscodeManager.shared.isSessionUnlocked
+        if !profileHiddenLocked {
+            for peer in state.peers {
+                if let peer = peer.peer, !hiddenPeerIds.contains(peer.id.toInt64()) {
+                    entries.append(GroupsInCommonListEntry(index: entries.count, peer: EnginePeer(peer)))
+                }
             }
         }
         let transaction = preparedTransition(from: self.currentEntries, to: entries, context: self.context, presentationData: presentationData, openPeer: { [weak self] peer in

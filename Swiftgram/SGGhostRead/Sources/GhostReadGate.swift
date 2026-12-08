@@ -1,5 +1,4 @@
 import Foundation
-import SGAppGroupIdentifier
 import SGSimpleSettings
 
 /// Ghost Mode — "Secretly Read Messages" (Android G2) gate.
@@ -31,13 +30,13 @@ import SGSimpleSettings
 /// TelegramCore queues (and in extension processes) where that cache may
 /// never have been refreshed. A raw `bool(forKey:)` read is always fresh.
 ///
-/// Both `UserDefaults.standard` and the app-group suite are consulted.
-/// Today Worker 3 stores the ghost flags in `.standard` only, so the
-/// group-suite read is a no-op — it exists so the gate keeps working if the
-/// flags are ever mirrored to the group suite (which is REQUIRED before the
-/// gate can be trusted in extension processes: the Siri-intent and
-/// notification-service processes do not share the main app's `.standard`
-/// defaults, so today they would read `false` there; see README.md).
+/// The flags live in the app-group suite (G-A migration in
+/// `SGSimpleSettings.migrate()`), so extension processes see the same
+/// values as the app. Reads go through
+/// `SGSimpleSettings.liveGhostBool(for:)` (audit 17-B1): fresh on every
+/// call, group suite wins when it holds an explicit value, `.standard`
+/// only as pre-migration / suite-unreachable fallback — an explicit
+/// group `false` is never overridden by a stale standard `true`.
 ///
 /// Thread-safety: every member is a pure read of `UserDefaults` (thread-safe)
 /// or of the `provider` static below. `provider` is test-only injection: a
@@ -54,8 +53,7 @@ public enum GhostReadGate {
         if let provider {
             return provider()
         }
-        return bool(forKey: SGSimpleSettings.Keys.ghostModeEnabled.rawValue)
-            && bool(forKey: SGSimpleSettings.Keys.ghostSecretlyRead.rawValue)
+        return SGSimpleSettings.liveIsGhostSecretlyReadActive
     }
 
     /// Should the client send a read receipt (`messages.readHistory` /
@@ -96,16 +94,4 @@ public enum GhostReadGate {
         return !isSecretlyReadActive
     }
 
-    private static func bool(forKey key: String) -> Bool {
-        if UserDefaults.standard.bool(forKey: key) {
-            return true
-        }
-        // App-group suite: the extension processes' view of the flags, once
-        // Worker 3 mirrors them there. Harmless no-op until then.
-        if let groupDefaults = UserDefaults(suiteName: sgAppGroupIdentifier()),
-           groupDefaults.bool(forKey: key) {
-            return true
-        }
-        return false
-    }
 }

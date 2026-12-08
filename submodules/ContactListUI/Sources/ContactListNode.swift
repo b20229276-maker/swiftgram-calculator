@@ -1,3 +1,4 @@
+import SGHiddenChats // MARK: Swiftgram — hidden chats (H1): contacts filtering (07-F6)
 import Foundation
 import UIKit
 import Display
@@ -1939,8 +1940,12 @@ public final class ContactListNode: ASDisplayNode {
                                 context.account.viewTracker.refreshCanSendMessagesForPeerIds(peerIds: Array(view.2.keys))
                             }
                             
-                            var peers = view.0.peers.map({ ContactListPeer.peer(peer: $0, isGlobal: false, participantCount: nil) })
-                            for (peer, memberCount) in chatListPeers {
+                            // Audit 07-F6: hidden peers are removed from
+                            // the main contact list and its chat-list
+                            // section (consistent with contact search).
+                            let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)
+                            var peers = view.0.peers.filter({ !hiddenPeerIds.contains($0.id.toInt64()) }).map({ ContactListPeer.peer(peer: $0, isGlobal: false, participantCount: nil) })
+                            for (peer, memberCount) in chatListPeers where !hiddenPeerIds.contains(peer.id.toInt64()) {
                                 peers.append(.peer(peer: peer, isGlobal: false, participantCount: memberCount))
                             }
                             var existingPeerIds = Set<EnginePeer.Id>()
@@ -2009,7 +2014,7 @@ public final class ContactListNode: ASDisplayNode {
                                 displaySortOptions: displaySortOptions,
                                 displayCallIcons: displayCallIcons,
                                 storySubscriptions: storySubscriptions,
-                                topPeers: topPeers.map { $0.peer
+                                topPeers: topPeers.filter { !hiddenPeerIds.contains($0.peer.id.toInt64()) }.map { $0.peer
                                 },
                                 topPeersPresentation: displayTopPeers,
                                 isPeerEnabled: isPeerEnabled,

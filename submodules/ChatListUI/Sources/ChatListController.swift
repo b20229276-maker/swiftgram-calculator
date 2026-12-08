@@ -229,6 +229,9 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
     /// unread folder, so turning the toggle off restores it. List-local
     /// UI state, deliberately not a persisted setting.
     private var sgPreviousFilterIdBeforeUnreadOnly: ChatListFilterTabEntryId?
+    /// Re-entry guard (audit D10-08): a double-tap while the folder
+    /// lookup/creation is in flight must not create two unread folders.
+    private var sgUnreadOnlyToggleInFlight = false
     var hasTabs: Bool {
         if let tabContainerData = self.tabContainerData {
             let isEmpty = tabContainerData.0.count <= 1 || tabContainerData.1
@@ -678,14 +681,37 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
                 }
             }
             
-            let displayRecentDownloads = context.account.postbox.tailChatListView(groupId: .root, filterPredicate: nil, count: 11, summaryComponents: ChatListEntrySummaryComponents(components: [:]))
-            |> map { view -> Bool in
-                return view.0.entries.count >= 10
+            let displayRecentDownloads = combineLatest(
+                context.account.postbox.tailChatListView(groupId: .root, filterPredicate: nil, count: 11, summaryComponents: ChatListEntrySummaryComponents(components: [:])),
+                sgHiddenChatsDidChangeSignal()
+            )
+            |> map { view, _ -> Bool in
+                // D3: hidden chats do not count towards showing the
+                // downloads indicator.
+                let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)
+                var visibleCount = 0
+                for entry in view.0.entries {
+                    if case let .MessageEntry(entryData) = entry, hiddenPeerIds.contains(entryData.renderedPeer.peerId.toInt64()) {
+                        continue
+                    }
+                    visibleCount += 1
+                }
+                return visibleCount >= 10
             }
             |> distinctUntilChanged
             
-            let stateSignal: Signal<State, NoError> = (combineLatest(queue: .mainQueue(), entriesWithFetchStatuses, recentDownloadItems(postbox: context.account.postbox), displayRecentDownloads)
-            |> map { entries, recentDownloadItems, displayRecentDownloads -> State in
+            let stateSignal: Signal<State, NoError> = (combineLatest(queue: .mainQueue(), entriesWithFetchStatuses, recentDownloadItems(postbox: context.account.postbox), displayRecentDownloads, sgHiddenChatsDidChangeSignal())
+            |> map { rawEntries, rawRecentDownloadItems, displayRecentDownloads, _ -> State in
+                // D3: a hidden chat's download must not light up the
+                // search-bar downloading/unseen indicator.
+                let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)
+                let entries = rawEntries.filter { entry, _ in
+                    if case let .messageId(messageId) = entry.id.locationKey {
+                        return !hiddenPeerIds.contains(messageId.peerId.toInt64())
+                    }
+                    return false
+                }
+                let recentDownloadItems = rawRecentDownloadItems.filter { !hiddenPeerIds.contains($0.message.id.peerId.toInt64()) }
                 if !entries.isEmpty && displayRecentDownloads {
                     var totalBytes = 0.0
                     var totalProgressInBytes = 0.0
@@ -774,7 +800,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
                                 return
                             }
                             strongSelf.clearUnseenDownloadsTimer = nil
-                            let _ = markAllRecentDownloadItemsAsSeen(postbox: strongSelf.context.account.postbox).startStandalone()
+                            let _ = markAllRecentDownloadItemsAsSeen(postbox: strongSelf.context.account.postbox, excludingPeerIds: HiddenChatStore.filterPeerIdSet(accountId: strongSelf.context.account.id.int64)).startStandalone()
                         }, queue: .mainQueue())
                         strongSelf.clearUnseenDownloadsTimer?.start()
                     }
@@ -1380,7 +1406,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
                 // classifies `.unread` (ChatListFilterPresetController).
                 // There is no `.unread` folder kind — do not add one.
                 // Turning it off returns to the previous folder.
-                items.append(.action(ContextMenuActionItem(text: SGProForwardStrings.unreadOnlyTitle, icon: { theme in
+                items.append(.action(ContextMenuActionItem(text: SGProForwardStrings.unreadOnlyMenuTitle, icon: { theme in
                     return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/ReadAll"), color: theme.contextMenu.primaryColor)
                 }, action: { [weak self] c, f in
                     c?.dismiss(completion: {
@@ -1537,11 +1563,11 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
                 // recorded, so the second pass falls straight through.
                 // `peerSelected` is an optional closure
                 // (ChatListNode.swift:1257), hence the `?` re-dispatch.
-                // List-level only: global search, `openPeer` and
-                // notification/widget/share deep links are NOT gated yet
-                // (see the patch file) — do not claim whole-app gating.
+                // Search-open and Contacts-open are gated too (19-H7);
+                // deep-link/notification/widget entry points remain
+                // coordinator-owned (see fix report patch).
                 if HiddenChatLockManager.shared.isLocked(peerIdValue: peer.id.toInt64(), accountId: self.context.account.id.int64),
-                   !HiddenChatLockManager.shared.isUnlockedInSession(peerIdValue: peer.id.toInt64()) {
+                   !HiddenChatLockManager.shared.isUnlockedInSession(peerIdValue: peer.id.toInt64(), accountId: self.context.account.id.int64) {
                     self.chatListDisplayNode.mainContainerNode.currentItemNode.clearHighlightAnimated(true)
                     HiddenChatLockGate.gateOpen(peerIdValue: peer.id.toInt64(), accountId: self.context.account.id.int64, presenter: self) { [weak self] in
                         guard let self else { return }
@@ -4489,8 +4515,13 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
     /// helper is internal to TelegramCore, so the rule is replicated
     /// here rather than imported.
     private func sgToggleUnreadOnly() {
+        guard !self.sgUnreadOnlyToggleInFlight else {
+            return
+        }
+        self.sgUnreadOnlyToggleInFlight = true
         let currentFilter = self.chatListDisplayNode.mainContainerNode.currentItemFilter
         let _ = (self.context.engine.peers.currentChatListFilters()
+        |> take(1)
         |> deliverOnMainQueue).startStandalone(next: { [weak self] filters in
             guard let self else {
                 return
@@ -4504,11 +4535,13 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
             if let unreadFolder = unreadFolder, currentFilter == .filter(unreadFolder.id) {
                 let previous = self.sgPreviousFilterIdBeforeUnreadOnly ?? .all
                 self.sgPreviousFilterIdBeforeUnreadOnly = nil
+                self.sgUnreadOnlyToggleInFlight = false
                 self.selectTab(id: previous, switchToChatsIfNeeded: true)
                 return
             }
             if let unreadFolder = unreadFolder {
                 self.sgPreviousFilterIdBeforeUnreadOnly = currentFilter
+                self.sgUnreadOnlyToggleInFlight = false
                 self.selectTab(id: .filter(unreadFolder.id), switchToChatsIfNeeded: true)
                 return
             }
@@ -4546,6 +4579,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
                 guard let self else {
                     return
                 }
+                self.sgUnreadOnlyToggleInFlight = false
                 self.selectTab(id: .filter(newId), switchToChatsIfNeeded: true)
             })
         })

@@ -389,7 +389,7 @@ swift_library(
     data = SGRESOURCES + [ # MARK: Swiftgram
         ":Icons",
         ":AppResources",
-        ":AppIntentVocabularyResources",
+        # ":AppIntentVocabularyResources", # Calculator build: Siri removed; do not ship intent phrases.
         ":InfoPlistStringResources",
         "//submodules/LegacyComponents:LegacyComponentsResources",
         "//submodules/LegacyComponents:LegacyComponentsAssets",
@@ -426,31 +426,14 @@ plist_fragment(
     extension = "plist",
     template =
     """
+    <!-- Calculator disguise: telegram/tg/ton/tonsite/tc schemes are NOT
+         registered, so other apps/websites cannot probe or open this app
+         as a Telegram client. Only the obscure sg scheme remains for
+         internal Swiftgram links. In-app tg:/ton: link parsing is
+         unaffected; external tg://login confirmation links no longer
+         open the app (code can be typed manually). -->
     <key>CFBundleURLTypes</key>
     <array>
-        <dict>
-            <key>CFBundleTypeRole</key>
-            <string>Viewer</string>
-            <key>CFBundleURLName</key>
-            <string>{telegram_bundle_id}</string>
-            <key>CFBundleURLSchemes</key>
-            <array>
-                <string>telegram</string>
-            </array>
-        </dict>
-        <dict>
-            <key>CFBundleTypeRole</key>
-            <string>Viewer</string>
-            <key>CFBundleURLName</key>
-            <string>{telegram_bundle_id}.compatibility</string>
-            <key>CFBundleURLSchemes</key>
-            <array>
-                <string>tg</string>
-                <string>tonsite</string>
-                <string>ton</string>
-                <string>tc</string>
-            </array>
-        </dict>
         <dict>
             <key>CFBundleTypeRole</key>
             <string>Viewer</string>
@@ -520,7 +503,9 @@ official_carplay_fragment = """
 <key>com.apple.developer.carplay-messaging</key>
 <true/>
 """
-carplay_fragment = official_carplay_fragment # MARK: Swiftgram if telegram_bundle_id in official_bundle_ids else ""
+# Calculator build: CarPlay messaging is an official-bundle capability; a free/shared
+# certificate cannot grant it, and a calculator must not appear in CarPlay.
+carplay_fragment = official_carplay_fragment if telegram_bundle_id in official_bundle_ids else ""
 
 icloud_fragment = "" if not telegram_enable_icloud else """
 <key>com.apple.developer.icloud-services</key>
@@ -557,15 +542,15 @@ associated_domains_fragment = "" if telegram_bundle_id not in official_bundle_id
 """
 #
 
-siri_fragment = "" if not telegram_enable_siri else """
-<key>com.apple.developer.siri</key>
-<true/>
-"""
+# Calculator build: Siri is completely removed (no Intents extension embedded,
+# no NSSiriUsageDescription / NSUserActivityTypes), so never request the Siri
+# entitlement even if the build configuration enables it.
+siri_fragment = ""
 
-aps_fragment = "" if telegram_aps_environment == "" else """
-<key>aps-environment</key>
-<string>{telegram_aps_environment}</string>
-""".format(telegram_aps_environment=telegram_aps_environment)
+# Calculator build: notifications are completely disabled (no NotificationService /
+# NotificationContent extensions embedded, no remote-notification background mode),
+# so never request aps-environment even if a provisioning profile offers push.
+aps_fragment = ""
 
 app_groups_fragment = """
     <key>com.apple.security.application-groups</key>
@@ -583,7 +568,9 @@ official_communication_notifications_fragment = """
 <key>com.apple.developer.usernotifications.communication</key>
 <true/>
 """
-communication_notifications_fragment = official_communication_notifications_fragment # MARK: Swiftgram if telegram_bundle_id in official_bundle_ids else ""
+# Calculator build: notifications are completely disabled; never request the
+# communication-notifications capability for a non-official bundle id.
+communication_notifications_fragment = official_communication_notifications_fragment if telegram_bundle_id in official_bundle_ids else ""
 
 official_notification_filtering_fragment = """
 <key>com.apple.developer.usernotifications.filtering</key>
@@ -1761,8 +1748,20 @@ swift_library(
     ]
 )'''
 
+plist_fragment(
+    name = "BroadcastUploadExtensionEntitlements",
+    extension = "entitlements",
+    template = """
+<key>com.apple.security.application-groups</key>
+<array>
+    <string>group.{telegram_bundle_id}</string>
+</array>
+""".format(telegram_bundle_id = telegram_bundle_id),
+)
+
 ios_extension(
     name = "BroadcastUploadExtension",
+    entitlements = ":BroadcastUploadExtensionEntitlements.entitlements",
     bundle_id = "{telegram_bundle_id}.BroadcastUpload".format(
         telegram_bundle_id = telegram_bundle_id,
     ),
@@ -1931,33 +1930,33 @@ plist_fragment(
         <key>NSAllowsArbitraryLoads</key>
         <true/>
     </dict>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
+    <!-- Calculator disguise: usage descriptions are calculator-neutral;
+         they must not mention Telegram, friends, chats or messages.
+         Keys are kept for features that remain after unlock. -->
     <key>NSCameraUsageDescription</key>
-    <string>We need this so that you can take and share photos and videos.</string>
+    <string>Allow access to the camera for a feature you choose to use.</string>
     <key>NSContactsUsageDescription</key>
-    <string>الحاسبة stores your contacts heavily encrypted in the Telegram cloud to let you connect with your friends across all your devices.</string>
+    <string>Allow access to your contacts for a feature you choose to use.</string>
     <key>NSFaceIDUsageDescription</key>
     <string>You can use Face ID to unlock the app.</string>
+    <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+    <string>Allow location access for a feature you choose to use, including in the background while that feature is active.</string>
     <key>NSLocationAlwaysUsageDescription</key>
-    <string>When you send your location to your friends, الحاسبة needs access to show them a map. You also need this to send locations from an Apple Watch.</string>
+    <string>Allow location access for a feature you choose to use, including in the background while that feature is active.</string>
     <key>NSLocationWhenInUseUsageDescription</key>
-    <string>When you send your location to your friends, الحاسبة needs access to show them a map.</string>
+    <string>Allow location access for a feature you choose to use.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>We need this so that you can record and share voice messages and videos with sound.</string>
+    <string>Allow access to the microphone for a feature you choose to use.</string>
     <key>NSMotionUsageDescription</key>
-    <string>When you send your location to your friends, الحاسبة needs access to show them a map.</string>
+    <string>Allow motion access for a feature you choose to use.</string>
     <key>NSPhotoLibraryAddUsageDescription</key>
-    <string>We need this so that you can share photos and videos from your photo library.</string>
+    <string>Allow saving images to your photo library.</string>
     <key>NSPhotoLibraryUsageDescription</key>
-    <string>We need this so that you can share photos and videos from your photo library.</string>
-    <key>NSSiriUsageDescription</key>
-    <string>You can use Siri to send messages.</string>
+    <string>Allow access to your photo library for a feature you choose to use.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
-    <string>We need this to transcribe audio messages on your request.</string>
-    <key>NSUserActivityTypes</key>
-    <array>
-        <string>INSendMessageIntent</string>
-        <string>RemindAboutChatIntent</string>
-    </array>
+    <string>Allow speech recognition for a feature you choose to use.</string>
     <key>UIAppFonts</key>
     <array>
         <string>AremacFS-Regular.otf</string>
@@ -1985,7 +1984,6 @@ plist_fragment(
         <string>audio</string>
         <string>fetch</string>
         <string>location</string>
-        <string>remote-notification</string>
         <string>voip</string>
         <string>processing</string>
     </array>
@@ -2021,30 +2019,6 @@ plist_fragment(
     <false/>
     <key>UIViewGroupOpacity</key>
     <false/>
-    <key>UTImportedTypeDeclarations</key>
-    <array>
-        <dict>
-            <key>UTTypeConformsTo</key>
-            <array>
-                <string>public.data</string>
-            </array>
-            <key>UTTypeDescription</key>
-            <string>Telegram iOS Color Theme File</string>
-            <key>UTTypeIconFiles</key>
-            <array>
-                <string>BlueIcon@3x.png</string>
-            </array>
-            <key>UTTypeIdentifier</key>
-            <string>org.telegram.Telegram-iOS.theme</string>
-            <key>UTTypeTagSpecification</key>
-            <dict>
-                <key>public.filename-extension</key>
-                <array>
-                    <string>tgios-theme</string>
-                </array>
-            </dict>
-        </dict>
-    </array>
     <key>CADisableMinimumFrameDurationOnPhone</key>
     <true/>
     <key>UIApplicationSupportsIndirectInputEvents</key>
@@ -2100,9 +2074,10 @@ ios_application(
         ":UrlTypesInfoPlist",
     ],
     app_icons = [ ":{}_icon".format(name) for name in composer_icon_folders ],
-    alternate_icons = [
-        ":{}".format(name) for name in alternate_icon_folders
-    ],
+    # Calculator disguise: no alternate icons are bundled, so the
+    # calculator icon cannot be replaced from Themes (setAlternateIconName
+    # with an unbundled name fails harmlessly). AppDelegate's icon list /
+    # setter no-op is the other half (worker I6).
     resources = [
         ":LaunchScreen",
         #":DefaultAppIcon",
@@ -2123,11 +2098,17 @@ ios_application(
         ":disableExtensionsSetting": [],
         "//conditions:default": [
             # ":SGActionRequestHandler", # UX sucks https://t.me/swiftgramchat/7335 # MARK: Swiftgram
-            ":ShareExtension",
-            ":NotificationContentExtension",
-            ":NotificationServiceExtension" + notificationServiceExtensionVersion,
-            ":IntentsExtension",
-            ":WidgetExtension",
+            # Calculator build: Share, NotificationContent, NotificationService,
+            # Intents (Siri) and Widget extensions are deliberately NOT embedded.
+            # Each one is an external surface that bypasses the calculator gate
+            # (share-sheet chat picker, notification reply UI, Siri send/search/
+            # call, widget-gallery chat previews) and contradicts the
+            # notifications-completely-disabled requirement. Their targets stay
+            # defined above (framework exported-symbols clients, GeneratedSources
+            # consumers, Tests/TelegramCoreBuildTest) so the Bazel graph is
+            # unchanged; they are simply not packaged into the app. Only
+            # BroadcastUpload (screen-share in calls, invisible otherwise)
+            # remains embedded.
             ":BroadcastUploadExtension",
         ],
     }),

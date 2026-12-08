@@ -35,6 +35,12 @@ public enum SGSettingsBackupStrings {
     public static func lastRestored(_ date: String) -> String { "Last restored: \(date)" }
     // Key: Settings.BackupRestore.NeverRestored
     public static let neverRestored = "Not restored yet"
+    // Key: Settings.BackupRestore.Restore.Confirm.Title
+    public static let restoreConfirmTitle = "Restore this backup?"
+    // Key: Settings.BackupRestore.Restore.Confirm.Text
+    public static func restoreConfirmText(date: String, sections: String) -> String {
+        "Backup from \(date): \(sections). Settings in the file replace your current settings and categories replace the stored lists. This cannot be undone."
+    }
     // Key: Settings.BackupRestore.Restored
     public static let restoredTitle = "Settings restored"
     // Key: Settings.BackupRestore.Restored.Text

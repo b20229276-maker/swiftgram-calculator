@@ -3,7 +3,25 @@ import Postbox
 internal import TelegramApi
 import SwiftSignalKit
 import MtProtoKit
+import SGGhostRead
 
+
+// Ghost Mode G2 (audit 03 #11): send-side gate. Operations queued before
+// ghost was enabled (or persisted across relaunch) must not flush while
+// secretly-read is on. Deferral is a delayed re-check, NOT completion:
+// these managers delete the log entry / pending action when the signal
+// completes, so completing here would silently drop the receipt instead
+// of delivering it after ghost is turned off (same semantics as the
+// SynchronizePeerReadState 60 s retry). The entry stays in the log and
+// the helper keeps its disposable, so no duplicate operation starts.
+private func ghostReadDeferredSignal(_ work: @escaping () -> Signal<Void, NoError>) -> Signal<Void, NoError> {
+    if GhostReadGate.shouldSendMessageContentsRead() {
+        return work()
+    }
+    return Signal<Void, NoError>.complete()
+        |> delay(60.0, queue: Queue.concurrentDefaultQueue())
+        |> then(deferred { ghostReadDeferredSignal(work) })
+}
 
 func addSecretChatOutgoingOperation(transaction: Transaction, peerId: PeerId, operation: SecretChatOutgoingOperationContents, state: SecretChatState) -> SecretChatState {
     var updatedState = state
@@ -160,7 +178,14 @@ func managedSecretChatOutgoingOperations(auxiliaryMethods: AccountAuxiliaryMetho
                                 case let .noop(layer, actionGloballyUniqueId):
                                     return sendServiceActionMessage(postbox: postbox, network: network, peerId: entry.peerId, action: .noop(layer: layer, actionGloballyUniqueId: actionGloballyUniqueId), tagLocalIndex: entry.tagLocalIndex, wasDelivered: operation.delivered)
                                 case let .readMessagesContent(layer, actionGloballyUniqueId, globallyUniqueIds):
-                                    return sendServiceActionMessage(postbox: postbox, network: network, peerId: entry.peerId, action: .readMessageContents(layer: layer, actionGloballyUniqueId: actionGloballyUniqueId, globallyUniqueIds: globallyUniqueIds), tagLocalIndex: entry.tagLocalIndex, wasDelivered: operation.delivered)
+                                    // Ghost Mode G2 (audit 03 #11/#15): a
+                                    // readMessagesContent op queued before
+                                    // ghost was enabled is deferred, not
+                                    // sent and not dropped. Later ops for
+                                    // this peer wait behind it (ordering).
+                                    return ghostReadDeferredSignal {
+                                        sendServiceActionMessage(postbox: postbox, network: network, peerId: entry.peerId, action: .readMessageContents(layer: layer, actionGloballyUniqueId: actionGloballyUniqueId, globallyUniqueIds: globallyUniqueIds), tagLocalIndex: entry.tagLocalIndex, wasDelivered: operation.delivered)
+                                    }
                                 case let .setMessageAutoremoveTimeout(layer, actionGloballyUniqueId, timeout, messageId):
                                     return sendServiceActionMessage(postbox: postbox, network: network, peerId: entry.peerId, action: .setMessageAutoremoveTimeout(layer: layer, actionGloballyUniqueId: actionGloballyUniqueId, timeout: timeout, messageId: messageId), tagLocalIndex: entry.tagLocalIndex, wasDelivered: operation.delivered)
                                 case let .resendOperations(layer, actionGloballyUniqueId, fromSeqNo, toSeqNo):

@@ -3,6 +3,24 @@ internal import TelegramApi
 import Postbox
 import SwiftSignalKit
 import MtProtoKit
+import SGGhostRead
+
+// Ghost Mode G2 (audit 03 #11): send-side gate. Operations queued before
+// ghost was enabled (or persisted across relaunch) must not flush while
+// secretly-read is on. Deferral is a delayed re-check, NOT completion:
+// these managers delete the log entry / pending action when the signal
+// completes, so completing here would silently drop the receipt instead
+// of delivering it after ghost is turned off (same semantics as the
+// SynchronizePeerReadState 60 s retry). The entry stays in the log and
+// the helper keeps its disposable, so no duplicate operation starts.
+private func ghostReadDeferredSignal(_ work: @escaping () -> Signal<Void, NoError>) -> Signal<Void, NoError> {
+    if GhostReadGate.shouldSendMessageContentsRead() {
+        return work()
+    }
+    return Signal<Void, NoError>.complete()
+        |> delay(60.0, queue: Queue.concurrentDefaultQueue())
+        |> then(deferred { ghostReadDeferredSignal(work) })
+}
 
 private final class ManagedSynchronizeMarkAllUnseenPersonalMessagesOperationsHelper {
     var operationDisposables: [Int32: Disposable] = [:]
@@ -81,7 +99,7 @@ func managedSynchronizeMarkAllUnseenPersonalMessagesOperations(postbox: Postbox,
             }
             
             for (entry, disposable) in beginOperations {
-                let signal = withTakenOperation(postbox: postbox, peerId: entry.peerId, operationType: SynchronizeMarkAllUnseenPersonalMessagesOperation.self, tag: tag, tagLocalIndex: entry.tagLocalIndex, { transaction, entry -> Signal<Void, NoError> in
+                let signal = ghostReadDeferredSignal { withTakenOperation(postbox: postbox, peerId: entry.peerId, operationType: SynchronizeMarkAllUnseenPersonalMessagesOperation.self, tag: tag, tagLocalIndex: entry.tagLocalIndex, { transaction, entry -> Signal<Void, NoError> in
                     if let entry = entry {
                         if let operation = entry.contents as? SynchronizeMarkAllUnseenPersonalMessagesOperation {
                             return synchronizeMarkAllUnseen(transaction: transaction, postbox: postbox, network: network, stateManager: stateManager, peerId: entry.peerId, operation: operation)
@@ -93,7 +111,7 @@ func managedSynchronizeMarkAllUnseenPersonalMessagesOperations(postbox: Postbox,
                 })
                     |> then(postbox.transaction { transaction -> Void in
                         let _ = transaction.operationLogRemoveEntry(peerId: entry.peerId, tag: tag, tagLocalIndex: entry.tagLocalIndex)
-                    })
+                    }) }
                 
                 disposable.set(signal.start())
             }
@@ -230,7 +248,7 @@ func markUnseenPersonalMessage(transaction: Transaction, id: MessageId, addSynch
                 return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: currentMessage.tags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: currentMessage.forwardInfo.flatMap(StoreMessageForwardInfo.init), authorId: currentMessage.author?.id, text: currentMessage.text, attributes: attributes, media: currentMessage.media))
             })
             
-            if addSynchronizeAction {
+            if addSynchronizeAction && GhostReadGate.shouldSendMessageContentsRead() {
                 transaction.setPendingMessageAction(type: .consumeUnseenPersonalMessage, id: id, action: ConsumePersonalMessageAction())
             }
         }
@@ -253,7 +271,7 @@ func managedSynchronizeMarkAllUnseenReactionsOperations(postbox: Postbox, networ
             }
             
             for (entry, disposable) in beginOperations {
-                let signal = withTakenOperation(postbox: postbox, peerId: entry.peerId, operationType: SynchronizeMarkAllUnseenReactionsOperation.self, tag: tag, tagLocalIndex: entry.tagLocalIndex, { transaction, entry -> Signal<Void, NoError> in
+                let signal = ghostReadDeferredSignal { withTakenOperation(postbox: postbox, peerId: entry.peerId, operationType: SynchronizeMarkAllUnseenReactionsOperation.self, tag: tag, tagLocalIndex: entry.tagLocalIndex, { transaction, entry -> Signal<Void, NoError> in
                     if let entry = entry {
                         if let operation = entry.contents as? SynchronizeMarkAllUnseenReactionsOperation {
                             return synchronizeMarkAllUnseenReactions(transaction: transaction, postbox: postbox, network: network, stateManager: stateManager, peerId: entry.peerId, operation: operation)
@@ -265,7 +283,7 @@ func managedSynchronizeMarkAllUnseenReactionsOperations(postbox: Postbox, networ
                 })
                     |> then(postbox.transaction { transaction -> Void in
                         let _ = transaction.operationLogRemoveEntry(peerId: entry.peerId, tag: tag, tagLocalIndex: entry.tagLocalIndex)
-                    })
+                    }) }
                 
                 disposable.set(signal.start())
             }
@@ -349,7 +367,7 @@ func managedSynchronizeMarkAllUnseenPollVotesOperations(postbox: Postbox, networ
             }
             
             for (entry, disposable) in beginOperations {
-                let signal = withTakenOperation(postbox: postbox, peerId: entry.peerId, operationType: SynchronizeMarkAllUnseenReactionsOperation.self, tag: tag, tagLocalIndex: entry.tagLocalIndex, { transaction, entry -> Signal<Void, NoError> in
+                let signal = ghostReadDeferredSignal { withTakenOperation(postbox: postbox, peerId: entry.peerId, operationType: SynchronizeMarkAllUnseenReactionsOperation.self, tag: tag, tagLocalIndex: entry.tagLocalIndex, { transaction, entry -> Signal<Void, NoError> in
                     if let entry = entry {
                         if let operation = entry.contents as? SynchronizeMarkAllUnseenReactionsOperation {
                             return synchronizeMarkAllUnseenPollVotes(transaction: transaction, postbox: postbox, network: network, stateManager: stateManager, peerId: entry.peerId, operation: operation)
@@ -361,7 +379,7 @@ func managedSynchronizeMarkAllUnseenPollVotesOperations(postbox: Postbox, networ
                 })
                     |> then(postbox.transaction { transaction -> Void in
                         let _ = transaction.operationLogRemoveEntry(peerId: entry.peerId, tag: tag, tagLocalIndex: entry.tagLocalIndex)
-                    })
+                    }) }
                 
                 disposable.set(signal.start())
             }
@@ -468,7 +486,7 @@ func markUnseenReactionOrPollVotesMessage(transaction: Transaction, id: MessageI
                 return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: tags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: currentMessage.forwardInfo.flatMap(StoreMessageForwardInfo.init), authorId: currentMessage.author?.id, text: currentMessage.text, attributes: attributes, media: media))
             })
             
-            if addSynchronizeAction {
+            if addSynchronizeAction && GhostReadGate.shouldSendMessageContentsRead() {
                 transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: id, action: ReadReactionAction())
             }
         }

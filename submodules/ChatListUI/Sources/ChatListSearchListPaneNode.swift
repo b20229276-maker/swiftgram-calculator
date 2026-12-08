@@ -1,4 +1,5 @@
 import Foundation
+import SGHiddenChats // MARK: Swiftgram — hidden chats (D3): downloads filtering
 import SGDownloadManager // MARK: Swiftgram — Download Manager (W14)
 import UIKit
 import AsyncDisplayKit
@@ -1573,7 +1574,10 @@ private final class StockDownloadStore: SGDownloadStore {
         guard let context = self.context, self.latestInProgress.contains(where: { $0.resourceId.stringRepresentation == resourceId }) else {
             return false
         }
-        (context.fetchManager as? FetchManagerImpl)?.raisePriority(resourceId: resourceId)
+        guard let fetchManager = context.fetchManager as? FetchManagerImpl else {
+            return false
+        }
+        fetchManager.raisePriority(resourceId: resourceId)
         return true
     }
 
@@ -1581,7 +1585,10 @@ private final class StockDownloadStore: SGDownloadStore {
         guard let context = self.context, self.latestInProgress.contains(where: { $0.resourceId.stringRepresentation == resourceId }) else {
             return false
         }
-        (context.fetchManager as? FetchManagerImpl)?.toggleInteractiveFetchPaused(resourceId: resourceId, isPaused: paused)
+        guard let fetchManager = context.fetchManager as? FetchManagerImpl else {
+            return false
+        }
+        fetchManager.toggleInteractiveFetchPaused(resourceId: resourceId, isPaused: paused)
         return true
     }
 
@@ -1589,7 +1596,10 @@ private final class StockDownloadStore: SGDownloadStore {
         guard let context = self.context, self.latestInProgress.contains(where: { $0.resourceId.stringRepresentation == resourceId }) else {
             return false
         }
-        (context.fetchManager as? FetchManagerImpl)?.cancelInteractiveFetches(resourceId: resourceId)
+        guard let fetchManager = context.fetchManager as? FetchManagerImpl else {
+            return false
+        }
+        fetchManager.cancelInteractiveFetches(resourceId: resourceId)
         return true
     }
 
@@ -1600,7 +1610,7 @@ private final class StockDownloadStore: SGDownloadStore {
         // Destructive stock data loss (clears the RecentDownloads list).
         // The host must confirm with the user before calling this; this
         // store never calls it on its own.
-        let _ = clearRecentDownloadList(postbox: context.account.postbox).startStandalone()
+        let _ = clearRecentDownloadList(postbox: context.account.postbox, excludingPeerIds: HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)).startStandalone()
     }
 }
 
@@ -2133,9 +2143,13 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
             sgDownloadProgress = (context.fetchManager as! FetchManagerImpl).entriesSummary
             |> mapToSignal { entries -> Signal<[String: Double], NoError> in
                 var progressSignals: [Signal<(String, Double), NoError>] = []
+                let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)
                 for entry in entries {
                     switch entry.id.locationKey {
-                    case .messageId:
+                    case let .messageId(messageId):
+                        if hiddenPeerIds.contains(messageId.peerId.toInt64()) {
+                            continue
+                        }
                         progressSignals.append(context.engine.resources.status(resource: EngineMediaResource(entry.resourceReference.resource))
                         |> map { status -> (String, Double) in
                             let progress: Double
@@ -2160,9 +2174,14 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                 }
                 return combineLatest(queue: .mainQueue(), progressSignals)
                 |> map { pairs in
-                    return Dictionary(pairs, uniquingKeysWith: { _, last in last })
+                    // Audit D10-11/F-13: progress is not rendered by
+                    // the stock rows, so quantise to whole percent;
+                    // with distinctUntilChanged below, sub-percent
+                    // ticks no longer rebuild the whole pane.
+                    return Dictionary(pairs.map { ($0.0, ($0.1 * 100.0).rounded() / 100.0) }, uniquingKeysWith: { _, last in last })
                 }
             }
+            |> distinctUntilChanged
         } else {
             sgDownloadProgress = .single([:])
         }
@@ -2170,8 +2189,8 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
         let downloadItems: Signal<(inProgressItems: [DownloadItem], doneItems: [RenderedRecentDownloadItem]), NoError>
         if key == .downloads {
             var firstTime = true
-            downloadItems = combineLatest(queue: .mainQueue(), (context.fetchManager as! FetchManagerImpl).entriesSummary, recentDownloadItems(postbox: context.account.postbox))
-            |> mapToSignal { entries, recentDownloadItems -> Signal<(inProgressItems: [DownloadItem], doneItems: [RenderedRecentDownloadItem]), NoError> in
+            downloadItems = combineLatest(queue: .mainQueue(), (context.fetchManager as! FetchManagerImpl).entriesSummary, recentDownloadItems(postbox: context.account.postbox), sgHiddenChatsDidChangeSignal())
+            |> mapToSignal { entries, recentDownloadItems, _ -> Signal<(inProgressItems: [DownloadItem], doneItems: [RenderedRecentDownloadItem]), NoError> in
                 var itemSignals: [Signal<DownloadItem?, NoError>] = []
 
                 for entry in entries {
@@ -2191,11 +2210,17 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
 
                 return combineLatest(queue: .mainQueue(), itemSignals)
                 |> map { items -> (inProgressItems: [DownloadItem], doneItems: [RenderedRecentDownloadItem]) in
-                    let inProgress = items.compactMap { $0 }
+                    // D3: hidden chats' downloads never appear here, are
+                    // not fed to the SG download queue, and (via the
+                    // filtered done list) are never marked seen or
+                    // cleared from this UI.
+                    let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)
+                    let inProgress = items.compactMap { $0 }.filter { !hiddenPeerIds.contains($0.message.id.peerId.toInt64()) }
+                    let doneItems = recentDownloadItems.filter { !hiddenPeerIds.contains($0.message.id.peerId.toInt64()) }
                     // MARK: Swiftgram Download Manager (W14)
                     sgDownloadStore.latestInProgress = inProgress
-                    sgDownloadStore.latestDone = recentDownloadItems
-                    return (inProgress, recentDownloadItems)
+                    sgDownloadStore.latestDone = doneItems
+                    return (inProgress, doneItems)
                 }
                 |> mapToSignal { value -> Signal<(inProgressItems: [DownloadItem], doneItems: [RenderedRecentDownloadItem]), NoError> in
                     if firstTime {
@@ -2402,6 +2427,14 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                         }
 
                         entries.append(.message(message, peer, nil, nil, presentationData, 1, selectionState?.contains(message.id), false, .downloaded(timestamp: item.timestamp, index: message.index), (item.resourceId, item.size, false), .recentlyDownloaded, false, nil, false, .everywhere))
+                    }
+                    // Audit D10-11/F-12: entries.sorted() orders
+                    // downloaded items by timestamp DESCENDING, which
+                    // defeated dateAscending. Preserve the constructed
+                    // order (in-progress by priority, then completed in
+                    // SG queue order) for ascending.
+                    if sgQueue.sortOrder == .dateAscending {
+                        return (entries, false, query)
                     }
                     return (entries.sorted(), false, query)
                 }
@@ -4216,7 +4249,7 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                             return
                         }
 
-                        let _ = clearRecentDownloadList(postbox: strongSelf.context.account.postbox).startStandalone()
+                        let _ = clearRecentDownloadList(postbox: strongSelf.context.account.postbox, excludingPeerIds: HiddenChatStore.filterPeerIdSet(accountId: strongSelf.context.account.id.int64)).startStandalone()
                     }))
 
                     actionSheet.setItemGroups([ActionSheetItemGroup(items: items), ActionSheetItemGroup(items: [
@@ -4235,6 +4268,18 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                     |> take(1)
                     |> deliverOnMainQueue).startStandalone(next: { entries in
                         guard let strongSelf = self, !entries.isEmpty else {
+                            return
+                        }
+                        // D3: pause/resume-all only touches downloads
+                        // visible in this pane, never hidden chats'.
+                        let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: strongSelf.context.account.id.int64)
+                        let entries = entries.filter { entry in
+                            if case let .messageId(messageId) = entry.id.locationKey {
+                                return !hiddenPeerIds.contains(messageId.peerId.toInt64())
+                            }
+                            return false
+                        }
+                        guard !entries.isEmpty else {
                             return
                         }
                         var allPaused = true
@@ -5117,7 +5162,7 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                     return
                 }
                 strongSelf.scheduledMarkRecentDownloadsAsSeen = false
-                let _ = markAllRecentDownloadItemsAsSeen(postbox: strongSelf.context.account.postbox).startStandalone()
+                let _ = markAllRecentDownloadItemsAsSeen(postbox: strongSelf.context.account.postbox, excludingPeerIds: HiddenChatStore.filterPeerIdSet(accountId: strongSelf.context.account.id.int64)).startStandalone()
             })
         }
     }

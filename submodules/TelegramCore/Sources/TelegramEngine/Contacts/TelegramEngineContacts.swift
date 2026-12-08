@@ -61,9 +61,10 @@ public extension TelegramEngine {
             // MARK: Swiftgram — hidden chats (H1): hidden peers never
             // appear in search. FoundPeer carries the peer itself (there
             // is no `FoundPeer.peerId` — filter on `peer.id.toInt64()`).
-            let hidden = HiddenChatStore(accountId: self.account.id.int64).hiddenPeerIdSet()
+            let accountId = self.account.id.int64
             return _internal_searchPeers(accountPeerId: self.account.peerId, postbox: self.account.postbox, network: self.account.network, query: query, scope: scope)
             |> map { local, remote in
+                let hidden = HiddenChatStore.filterPeerIdSet(accountId: accountId)
                 return (local.filter { !hidden.contains($0.peer.id.toInt64()) }, remote.filter { !hidden.contains($0.peer.id.toInt64()) })
             }
         }
@@ -73,7 +74,7 @@ public extension TelegramEngine {
             // appear in search. In-chat search (within an already-open
             // chat) does not go through this signal, so filtering here
             // only affects cross-chat/global search.
-            let hidden = HiddenChatStore(accountId: self.account.id.int64).hiddenPeerIdSet()
+            let accountId = self.account.id.int64
             return self.account.postbox.searchPeers(query: query, predicate: predicate)
             |> map { peers in
                 switch scope {
@@ -118,16 +119,18 @@ public extension TelegramEngine {
                 }
             }
             |> map { peers in
-                peers.filter { !hidden.contains($0.peerId.toInt64()) }
+                let hidden = HiddenChatStore.filterPeerIdSet(accountId: accountId)
+                return peers.filter { !hidden.contains($0.peerId.toInt64()) }
             }
         }
 
         public func searchContacts(query: String) -> Signal<([EnginePeer], [EnginePeer.Id: EnginePeer.Presence]), NoError> {
             // MARK: Swiftgram — hidden chats (H1): a hidden peer must not
             // surface as a contact-search row either.
-            let hidden = HiddenChatStore(accountId: self.account.id.int64).hiddenPeerIdSet()
+            let accountId = self.account.id.int64
             return self.account.postbox.searchContacts(query: query)
             |> map { peers, presences in
+                let hidden = HiddenChatStore.filterPeerIdSet(accountId: accountId)
                 let visiblePeers = peers.filter { !hidden.contains($0.id.toInt64()) }.map(EnginePeer.init)
                 return (visiblePeers, presences.filter { !hidden.contains($0.key.toInt64()) }.mapValues(EnginePeer.Presence.init))
             }

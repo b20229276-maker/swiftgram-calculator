@@ -70,7 +70,7 @@ public final class SGHiddenAccounts {
 
     public init(userDefaults: UserDefaults? = nil) {
         // Same fallback as SGSimpleSettings: group suite, else .standard.
-        self.userDefaults = userDefaults ?? UserDefaults(suiteName: sgAppGroupIdentifier()) ?? .standard
+        self.userDefaults = userDefaults ?? sgAppGroupUserDefaults()
     }
 
     // MARK: - Raw id-set access
@@ -95,6 +95,10 @@ public final class SGHiddenAccounts {
     private func writeIds(_ ids: Set<Int64>, forKey key: String) {
         // Sorted for a stable, human-readable plist.
         self.userDefaults.set(ids.sorted(), forKey: key)
+        // Audit 09 R2: flush so the NotificationService extension process
+        // cannot read the pre-hide set for a push arriving in the same
+        // instant as the hide. Deprecated but functional.
+        self.userDefaults.synchronize()
     }
 
     // MARK: - Hidden accounts (H2)
@@ -165,14 +169,42 @@ public final class SGHiddenAccounts {
         }
     }
 
+    /// Audit 09 B7: drop hidden/muted ids that no longer correspond to an
+    /// account record (logged out and deleted, or removed from the app),
+    /// so counts derived from `hiddenAccountIds` cannot disagree with the
+    /// reveal list forever and a stale id is not stuck un-unhideable.
+    /// Callers must pass the ids of ALL account records (including
+    /// logged-out ones, whose hidden state must survive a session
+    /// restore), never only the currently-loaded contexts — pruning
+    /// against a partial list would silently unhide a live account.
+    /// Returns true when anything was pruned.
+    @discardableResult
+    public func pruneStaleIds(liveAccountRecordIds: Set<Int64>) -> Bool {
+        self.lock.lock()
+        var changed = false
+        for key in [Self.hiddenAccountIdsKey, Self.mutedAccountIdsKey] {
+            let ids = self.readIds(forKey: key)
+            let kept = ids.intersection(liveAccountRecordIds)
+            if kept != ids {
+                self.writeIds(kept, forKey: key)
+                changed = true
+            }
+        }
+        self.lock.unlock()
+        if changed {
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
+        return changed
+    }
+
     // MARK: - Per-account mute (H9, mute part only)
 
     /// All currently muted account ids (raw `AccountRecordId.int64`).
     /// Mute is independent of hiding: any account, visible or hidden, can
-    /// be muted. Muting suppresses push notifications for that account
-    /// only; it does NOT hide the account and does NOT remove its badge
-    /// contribution (badge removal is a hiding property — see
-    /// `SGHiddenAccountFiltering`).
+    /// be muted. Muting suppresses push notifications and incoming-call
+    /// ringing for that account; it does NOT hide the account. (The
+    /// shipped tab-avatar badge sum also excludes muted accounts —
+    /// audit 09 R4: this doc previously claimed otherwise.)
     public var mutedAccountIds: Set<Int64> {
         self.lock.lock()
         defer { self.lock.unlock() }
@@ -212,11 +244,12 @@ public final class SGHiddenAccounts {
         return self.isAccountHidden(accountId) || self.isAccountMuted(accountId)
     }
 
-    /// Badge suppression: suppress when the account is hidden. Muted
-    /// accounts still contribute to badges (deliberate: muting is about
-    /// sound/banners, and stock Telegram has a separate "count only
-    /// unmuted" display option; conflating the two would silently change
-    /// badge counts for users who only muted).
+    /// Badge suppression: suppress when the account is hidden. NOTE
+    /// (audit 09 R4): the one shipped cross-account badge sum
+    /// (`PeerInfoScreen` tab avatar) excludes muted accounts as well;
+    /// this predicate alone does not describe that sum. Callers summing
+    /// badges must apply `shouldSuppressNotification` if they want the
+    /// shipped behaviour.
     public func shouldSuppressBadge(forAccountId accountId: Int64) -> Bool {
         return self.isAccountHidden(accountId)
     }

@@ -1,4 +1,5 @@
 import Foundation
+import SGHiddenChats // MARK: Swiftgram — hidden chats (D9): story viewer/reaction lists
 import SwiftSignalKit
 import Postbox
 internal import TelegramApi
@@ -543,7 +544,9 @@ public final class EngineStoryViewListContext {
                                                                 seenCount: views.seenCount,
                                                                 reactedCount: views.reactedCount,
                                                                 forwardCount: views.forwardCount,
-                                                                seenPeers: views.seenPeerIds.compactMap { id -> EnginePeer? in
+                                                                seenPeers: views.seenPeerIds.filter { id in
+                                                                    !HiddenChatStore.isHiddenForFiltering(peerIdValue: id.toInt64(), accountId: account.id.int64)
+                                                                }.compactMap { id -> EnginePeer? in
                                                                     return transaction.getPeer(id).flatMap(EnginePeer.init)
                                                                 },
                                                                 reactions: views.reactions,
@@ -750,7 +753,9 @@ public final class EngineStoryViewListContext {
                                                                 seenCount: views.seenCount,
                                                                 reactedCount: views.reactedCount,
                                                                 forwardCount: views.forwardCount,
-                                                                seenPeers: views.seenPeerIds.compactMap { id -> EnginePeer? in
+                                                                seenPeers: views.seenPeerIds.filter { id in
+                                                                    !HiddenChatStore.isHiddenForFiltering(peerIdValue: id.toInt64(), accountId: account.id.int64)
+                                                                }.compactMap { id -> EnginePeer? in
                                                                     return transaction.getPeer(id).flatMap(EnginePeer.init)
                                                                 },
                                                                 reactions: views.reactions,
@@ -878,9 +883,13 @@ public final class EngineStoryViewListContext {
     
     private let queue: Queue
     private let impl: QueueLocalObject<Impl>
-    
+    private let accountId: Int64
+    private let peerId: EnginePeer.Id
+
     public var state: Signal<State, NoError> {
-        return Signal { subscriber in
+        let accountId = self.accountId
+        let storyPeerId = self.peerId
+        let rawState: Signal<State, NoError> = Signal { subscriber in
             let disposable = MetaDisposable()
             self.impl.with { impl in
                 disposable.set(impl.statePromise.get().start(next: { state in
@@ -898,11 +907,55 @@ public final class EngineStoryViewListContext {
             }
             return disposable
         }
+        // D9: hidden viewers/reactors/reposters are never named here, and
+        // counts are reduced by the hidden items actually loaded (a
+        // not-yet-loaded page can still inflate the server total until
+        // it is fetched). Re-emits on hide/unhide; unhiding restores
+        // rows because the internal state keeps them. The story owner's
+        // own list is shown in full only while the hidden session is
+        // PIN-unlocked; while locked it is empty.
+        return combineLatest(rawState, sgHiddenChatsDidChangeSignal())
+        |> map { state, _ -> State in
+            let hidden = HiddenChatStore.filterPeerIdSet(accountId: accountId)
+            guard !hidden.isEmpty else {
+                return state
+            }
+            if hidden.contains(storyPeerId.toInt64()) {
+                if HiddenChatPasscodeManager.shared.isSessionUnlocked {
+                    return state
+                }
+                return State(totalCount: 0, totalReactedCount: 0, items: [], loadMoreToken: nil)
+            }
+            var visibleItems: [Item] = []
+            var hiddenCount = 0
+            var hiddenReactedCount = 0
+            for item in state.items {
+                if hidden.contains(item.peer.id.toInt64()) {
+                    hiddenCount += 1
+                    if item.reaction != nil {
+                        hiddenReactedCount += 1
+                    }
+                } else {
+                    visibleItems.append(item)
+                }
+            }
+            guard hiddenCount > 0 else {
+                return state
+            }
+            return State(
+                totalCount: max(visibleItems.count, state.totalCount - hiddenCount),
+                totalReactedCount: max(0, state.totalReactedCount - hiddenReactedCount),
+                items: visibleItems,
+                loadMoreToken: state.loadMoreToken
+            )
+        }
     }
-    
+
     init(account: Account, peerId: EnginePeer.Id, storyId: Int32, views: EngineStoryItem.Views, listMode: ListMode, sortMode: SortMode, searchQuery: String?, parentSource: EngineStoryViewListContext?) {
         let queue = Queue.mainQueue()
         self.queue = queue
+        self.accountId = account.id.int64
+        self.peerId = peerId
         self.impl = QueueLocalObject(queue: queue, generate: {
             return Impl(queue: queue, account: account, peerId: peerId, storyId: storyId, views: views, listMode: listMode, sortMode: sortMode, searchQuery: searchQuery, parentSource: parentSource?.impl.syncWith { $0 })
         })

@@ -67,6 +67,10 @@ public final class PatternView: UIView {
     private var currentTouchPoint: CGPoint?
     private var isDrawing: Bool = false
     private var errorState: Bool = false
+    /// The one touch that owns the current draw (audit M7): a second
+    /// finger must not reset or complete the first finger's pattern,
+    /// which would manufacture a wrong attempt toward the cooldown.
+    private weak var activeTouch: UITouch?
 
     private let feedbackGenerator = UIImpactFeedbackGenerator(style: .light)
 
@@ -157,7 +161,8 @@ public final class PatternView: UIView {
     // MARK: - Touch handling
 
     public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard self.isInputEnabled, let touch = touches.first else { return }
+        guard self.isInputEnabled, self.activeTouch == nil, let touch = touches.first else { return }
+        self.activeTouch = touch
         self.errorState = false
         self.touchedDots = []
         self.isDrawing = true
@@ -170,7 +175,7 @@ public final class PatternView: UIView {
     }
 
     public override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard self.isInputEnabled, self.isDrawing, let touch = touches.first else { return }
+        guard self.isInputEnabled, self.isDrawing, let touch = self.activeTouch, touches.contains(touch) else { return }
         let point = touch.location(in: self)
         self.currentTouchPoint = point
         if let index = self.dotIndex(at: point) {
@@ -180,7 +185,8 @@ public final class PatternView: UIView {
     }
 
     public override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard self.isDrawing else { return }
+        guard self.isDrawing, let touch = self.activeTouch, touches.contains(touch) else { return }
+        self.activeTouch = nil
         self.isDrawing = false
         self.currentTouchPoint = nil
         let pattern = self.touchedDots
@@ -193,10 +199,12 @@ public final class PatternView: UIView {
     }
 
     public override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = self.activeTouch, touches.contains(touch) else { return }
         self.cancelCurrentDraw()
     }
 
     private func cancelCurrentDraw() {
+        self.activeTouch = nil
         self.isDrawing = false
         self.currentTouchPoint = nil
         self.touchedDots = []
@@ -208,6 +216,7 @@ public final class PatternView: UIView {
     /// Clears the drawn path (called by the host after it has consumed a
     /// pattern, and after an error is acknowledged).
     public func clear() {
+        self.activeTouch = nil
         self.errorState = false
         self.touchedDots = []
         self.currentTouchPoint = nil

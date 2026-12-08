@@ -1,4 +1,5 @@
 import Foundation
+import SGHiddenChats // MARK: Swiftgram — hidden chats (D12): recommended bots filtering
 import Postbox
 import SwiftSignalKit
 internal import TelegramApi
@@ -98,19 +99,20 @@ public struct RecommendedBots: Equatable {
 
 func _internal_recommendedBotPeerIds(account: Account, peerId: EnginePeer.Id) -> Signal<[EnginePeer.Id]?, NoError> {
     let key = PostboxViewKey.cachedItem(entryId(peerId: peerId))
-    return account.postbox.combinedView(keys: [key])
-    |> mapToSignal { views -> Signal<[EnginePeer.Id]?, NoError> in
+    return combineLatest(account.postbox.combinedView(keys: [key]), sgHiddenChatsDidChangeSignal())
+    |> mapToSignal { views, _ -> Signal<[EnginePeer.Id]?, NoError> in
         guard let cachedBots = (views.views[key] as? CachedItemView)?.value?.get(CachedRecommendedBots.self), !cachedBots.peerIds.isEmpty else {
             return .single(nil)
         }
-        return .single(cachedBots.peerIds)
+        let hidden = HiddenChatStore.filterPeerIdSet(accountId: account.id.int64)
+        return .single(cachedBots.peerIds.filter { !hidden.contains($0.toInt64()) })
     }
 }
 
 func _internal_recommendedBots(account: Account, peerId: EnginePeer.Id) -> Signal<RecommendedBots?, NoError> {
     let key = PostboxViewKey.cachedItem(entryId(peerId: peerId))
-    return account.postbox.combinedView(keys: [key])
-    |> mapToSignal { views -> Signal<RecommendedBots?, NoError> in
+    return combineLatest(account.postbox.combinedView(keys: [key]), sgHiddenChatsDidChangeSignal())
+    |> mapToSignal { views, _ -> Signal<RecommendedBots?, NoError> in
         guard let cachedBots = (views.views[key] as? CachedItemView)?.value?.get(CachedRecommendedBots.self) else {
             return .single(nil)
         }
@@ -118,13 +120,19 @@ func _internal_recommendedBots(account: Account, peerId: EnginePeer.Id) -> Signa
             return .single(nil)
         }
         return account.postbox.transaction { transaction -> RecommendedBots? in
+            let hidden = HiddenChatStore.filterPeerIdSet(accountId: account.id.int64)
             var bots: [EnginePeer] = []
+            var hiddenCount: Int32 = 0
             for peerId in cachedBots.peerIds {
+                if hidden.contains(peerId.toInt64()) {
+                    hiddenCount += 1
+                    continue
+                }
                 if let peer = transaction.getPeer(peerId) {
                     bots.append(EnginePeer(peer))
                 }
             }
-            return RecommendedBots(bots: bots, count: cachedBots.count)
+            return RecommendedBots(bots: bots, count: max(Int32(bots.count), cachedBots.count - hiddenCount))
         }
     }
 }

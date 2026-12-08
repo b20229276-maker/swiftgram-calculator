@@ -1,4 +1,5 @@
 import Foundation
+import SGHiddenChats // MARK: Swiftgram — hidden chats (D2)
 import UIKit
 import Display
 import AsyncDisplayKit
@@ -1097,9 +1098,10 @@ final class StorageUsageScreenComponent: Component {
                     )
                     |> map { peers -> [CacheStorageSettings.PeerStorageCategory: Int32] in
                         var result: [CacheStorageSettings.PeerStorageCategory: Int32] = [:]
-                        
+                        let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)
+
                         for (_, peer) in peers {
-                            guard let peer else {
+                            guard let peer, !hiddenPeerIds.contains(peer.id.toInt64()) else {
                                 continue
                             }
                             switch peer {
@@ -1134,9 +1136,10 @@ final class StorageUsageScreenComponent: Component {
                         
                         return cacheSettings
                     },
-                    cacheSettingsExceptionCount
+                    cacheSettingsExceptionCount,
+                    sgHiddenChatsDidChangeSignal()
                 )
-                |> deliverOnMainQueue).start(next: { [weak self] cacheSettings, cacheSettingsExceptionCount in
+                |> deliverOnMainQueue).start(next: { [weak self] cacheSettings, cacheSettingsExceptionCount, _ in
                     guard let self else {
                         return
                     }
@@ -2094,6 +2097,9 @@ final class StorageUsageScreenComponent: Component {
                             guard let self, let component = self.component else {
                                 return
                             }
+                            if HiddenChatStore.isHiddenForFiltering(peerIdValue: peer.id.toInt64(), accountId: component.context.account.id.int64) && !HiddenChatPasscodeManager.shared.isSessionUnlocked {
+                                return
+                            }
                             
                             let presentationData = component.context.sharedContext.currentPresentationData.with { $0 }
                             
@@ -2583,6 +2589,10 @@ final class StorageUsageScreenComponent: Component {
             guard let component = self.component else {
                 return
             }
+            // D2: tap must not open a hidden chat's storage/profile.
+            if HiddenChatStore.isHiddenForFiltering(peerIdValue: peer.id.toInt64(), accountId: component.context.account.id.int64) && !HiddenChatPasscodeManager.shared.isSessionUnlocked {
+                return
+            }
             guard let controller = self.controller?() else {
                 return
             }
@@ -2601,6 +2611,10 @@ final class StorageUsageScreenComponent: Component {
         
         private func messageGaleryContextAction(messageId: EngineMessage.Id, sourceView: UIView, sourceRect: CGRect, gesture: ContextGesture?) {
             guard let component = self.component, let aggregatedData = self.aggregatedData, let message = aggregatedData.messages[messageId] else {
+                gesture?.cancel()
+                return
+            }
+            if HiddenChatStore.isHiddenForFiltering(peerIdValue: messageId.peerId.toInt64(), accountId: component.context.account.id.int64) && !HiddenChatPasscodeManager.shared.isSessionUnlocked {
                 gesture?.cancel()
                 return
             }
@@ -3191,7 +3205,11 @@ final class StorageUsageScreenComponent: Component {
                 |> map { peers -> [(peer: EnginePeer, value: Int32)] in
                     var result: [(peer: EnginePeer, value: Int32)] = []
 
+                    let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)
                     for item in accountSpecificSettings.peerStorageTimeoutExceptions {
+                        if hiddenPeerIds.contains(item.key.toInt64()) {
+                            continue
+                        }
                         guard let peer = peers[item.key] ?? nil else {
                             continue
                         }

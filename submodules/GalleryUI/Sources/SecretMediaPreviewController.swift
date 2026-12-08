@@ -1,3 +1,4 @@
+import SGSimpleSettings // MARK: Swiftgram — Ghost Mode secretly-read (D9-01 screenshot gate)
 import Foundation
 import UIKit
 import AsyncDisplayKit
@@ -422,6 +423,12 @@ public final class SecretMediaPreviewController: ViewController {
             self.screenCaptureEventsDisposable = (screenCaptureEvents()
             |> deliverOnMainQueue).start(next: { [weak self] _ in
                 if let strongSelf = self, strongSelf.traceVisibility() {
+                    // D9-01: suppress both the cloud view-once screenshot
+                    // notification and the secret-chat variant while
+                    // secretly-read is on (live read).
+                    if SGSimpleSettings.liveIsGhostSecretlyReadActive {
+                        return
+                    }
                     if strongSelf.messageId.peerId.namespace == Namespaces.Peer.CloudUser {
                         let _ = enqueueMessages(account: strongSelf.context.account, peerId: strongSelf.messageId.peerId, messages: [.message(text: "", attributes: [], inlineStickers: [:], mediaReference: .standalone(media: TelegramMediaAction(action: TelegramMediaActionType.historyScreenshot)), threadId: nil, replyToMessageId: nil, replyToStoryId: nil, localGroupingKey: nil, correlationId: nil, bubbleUpEmojiOrStickersets: [])]).start()
                     } else if strongSelf.messageId.peerId.namespace == Namespaces.Peer.SecretChat {

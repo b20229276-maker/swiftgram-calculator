@@ -1,3 +1,4 @@
+import SGHiddenChats // MARK: Swiftgram — hidden chats (H1): real chat-list filtering (07-F1)
 import Foundation
 import Postbox
 import TelegramCore
@@ -56,7 +57,25 @@ private func filteredCommunityChatListItems(_ items: [EngineChatList.Item]) -> [
     }
 }
 
+/// Audit 07-F1/F3/F13: every .chatList location (main/archive/folder/
+/// pinned) passes through here; filter hidden peers and re-emit on
+/// hide/unhide so rows vanish/appear immediately.
 private func chatListNodeViewUpdateWithCommunitySummaries(account: Account, update: ChatListNodeViewUpdate) -> Signal<ChatListNodeViewUpdate, NoError> {
+    let accountId = account.id.int64
+    return combineLatest(
+        chatListNodeViewUpdateWithCommunitySummariesImpl(account: account, update: update),
+        sgHiddenChatsDidChangeSignal()
+    )
+    |> map { update, _ -> ChatListNodeViewUpdate in
+        return ChatListNodeViewUpdate(
+            list: update.list.sgFilteringHiddenPeers(HiddenChatStore.filterPeerIdSet(accountId: accountId)),
+            type: update.type,
+            scrollPosition: update.scrollPosition
+        )
+    }
+}
+
+private func chatListNodeViewUpdateWithCommunitySummariesImpl(account: Account, update: ChatListNodeViewUpdate) -> Signal<ChatListNodeViewUpdate, NoError> {
     let baseItems = filteredCommunityChatListItems(update.list.items)
     let baseList = EngineChatList(
         items: baseItems,
@@ -311,6 +330,10 @@ public func chatListViewForLocation(chatListLocation: ChatListControllerLocation
             }
             
             var items: [EngineChatList.Item] = []
+            // Audit 07-F11: a hidden forum's topic list is empty.
+            if HiddenChatStore.isHiddenForFiltering(peerIdValue: peerId.toInt64(), accountId: account.id.int64) {
+                return ChatListNodeViewUpdate(list: EngineChatList(items: [], groupItems: [], additionalItems: [], hasEarlier: false, hasLater: false, isLoading: false), type: .Generic, scrollPosition: nil)
+            }
             for item in view.items {
                 guard let peer = view.peer else {
                     continue
@@ -449,8 +472,13 @@ public func chatListViewForLocation(chatListLocation: ChatListControllerLocation
             }
              
             var items: [EngineChatList.Item] = []
+            let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: account.id.int64)
             for item in view.items {
                 guard let sourcePeer = item.peer else {
+                    continue
+                }
+                // Audit 07-F11: hidden source peers are not named here.
+                if hiddenPeerIds.contains(sourcePeer.id.toInt64()) {
                     continue
                 }
                 

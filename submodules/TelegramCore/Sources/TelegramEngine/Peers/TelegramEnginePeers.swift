@@ -1,3 +1,4 @@
+import SGHiddenChats // MARK: Swiftgram — hidden chats (H1): recent/top filtering
 import Foundation
 import SwiftSignalKit
 import Postbox
@@ -648,7 +649,13 @@ public extension TelegramEngine {
         }
 
         public func recentlySearchedPeers() -> Signal<[RecentlySearchedPeer], NoError> {
+            // Audit 07-F5: recently-searched must not resurrect hidden chats.
+            let accountId = self.account.id.int64
             return _internal_recentlySearchedPeers(postbox: self.account.postbox)
+            |> map { peers in
+                let hidden = HiddenChatStore.filterPeerIdSet(accountId: accountId)
+                return peers.filter { !hidden.contains($0.peer.peerId.toInt64()) }
+            }
         }
 
         public func removePeerChat(peerId: PeerId, reportChatSpam: Bool, deleteGloballyIfPossible: Bool = false) -> Signal<Void, NoError> {
@@ -712,7 +719,19 @@ public extension TelegramEngine {
         }
 
         public func recentPeers() -> Signal<RecentPeers, NoError> {
+            // Audit 07-F5: top/recent peers filtered at the engine choke
+            // point (chat-list search, contacts, QuickShare, share).
+            let accountId = self.account.id.int64
             return _internal_recentPeers(accountPeerId: self.account.peerId, postbox: self.account.postbox)
+            |> map { value -> RecentPeers in
+                switch value {
+                case let .peers(peers):
+                    let hidden = HiddenChatStore.filterPeerIdSet(accountId: accountId)
+                    return .peers(peers.filter { !hidden.contains($0.id.toInt64()) })
+                case .disabled:
+                    return .disabled
+                }
+            }
         }
 
         public func managedUpdatedRecentPeers() -> Signal<Void, NoError> {
@@ -720,7 +739,16 @@ public extension TelegramEngine {
         }
         
         public func recentApps() -> Signal<[EnginePeer.Id], NoError> {
-            return _internal_recentApps(accountPeerId: self.account.peerId, postbox: self.account.postbox)
+            // D13: a hidden bot/channel must not appear under Apps.
+            let accountId = self.account.id.int64
+            return combineLatest(
+                _internal_recentApps(accountPeerId: self.account.peerId, postbox: self.account.postbox),
+                sgHiddenChatsDidChangeSignal()
+            )
+            |> map { peerIds, _ -> [EnginePeer.Id] in
+                let hidden = HiddenChatStore.filterPeerIdSet(accountId: accountId)
+                return peerIds.filter { !hidden.contains($0.toInt64()) }
+            }
         }
         
         public func managedUpdatedRecentApps() -> Signal<Void, NoError> {
@@ -740,9 +768,17 @@ public extension TelegramEngine {
         }
 
         public func recentlyUsedInlineBots() -> Signal<[(EnginePeer, Double)], NoError> {
-            return _internal_recentlyUsedInlineBots(postbox: self.account.postbox)
-            |> map { list -> [(EnginePeer, Double)] in
-                return list.map { peer, rating in
+            // D8: hidden bots are not offered as inline/mention suggestions.
+            let accountId = self.account.id.int64
+            return combineLatest(
+                _internal_recentlyUsedInlineBots(postbox: self.account.postbox),
+                sgHiddenChatsDidChangeSignal()
+            )
+            |> map { list, _ -> [(EnginePeer, Double)] in
+                let hidden = HiddenChatStore.filterPeerIdSet(accountId: accountId)
+                return list.filter { peer, _ in
+                    !hidden.contains(peer.id.toInt64())
+                }.map { peer, rating in
                     return (EnginePeer(peer), rating)
                 }
             }

@@ -1,4 +1,5 @@
 import Foundation
+import SGHiddenChats // MARK: Swiftgram — hidden chats (D8)
 import UIKit
 import AsyncDisplayKit
 import Display
@@ -41,13 +42,13 @@ private enum PeerMembersListEntryStableId: Hashable {
 
 private enum PeerMembersListEntry: Comparable, Identifiable {
     case addMember(PresentationTheme, String)
-    case member(theme: PresentationTheme, index: Int, member: PeerInfoMember)
+    case member(theme: PresentationTheme, index: Int, member: PeerInfoMember, isHiddenLocked: Bool)
         
     var stableId: PeerMembersListEntryStableId {
         switch self {
             case .addMember:
                 return .addMember
-            case let .member(_, _, member):
+            case let .member(_, _, member, _):
                 return .peer(member.id)
         }
     }
@@ -60,8 +61,8 @@ private enum PeerMembersListEntry: Comparable, Identifiable {
                 } else {
                     return false
                 }
-            case let .member(lhsTheme, lhsIndex, lhsMember):
-                if case let .member(rhsTheme, rhsIndex, rhsMember) = rhs, lhsTheme === rhsTheme, lhsIndex == rhsIndex, lhsMember == rhsMember {
+            case let .member(lhsTheme, lhsIndex, lhsMember, lhsHidden):
+                if case let .member(rhsTheme, rhsIndex, rhsMember, rhsHidden) = rhs, lhsTheme === rhsTheme, lhsIndex == rhsIndex, lhsMember == rhsMember, lhsHidden == rhsHidden {
                     return true
                 } else {
                     return false
@@ -78,11 +79,11 @@ private enum PeerMembersListEntry: Comparable, Identifiable {
                     case .member:
                         return true
                 }
-            case let .member(_, lhsIndex, _):
+            case let .member(_, lhsIndex, _, _):
                 switch rhs {
                     case .addMember:
                         return false
-                    case let .member(_, rhsIndex, _):
+                    case let .member(_, rhsIndex, _, _):
                         return lhsIndex < rhsIndex
                 }
         }
@@ -94,7 +95,11 @@ private enum PeerMembersListEntry: Comparable, Identifiable {
                 return ItemListPeerActionItem(presentationData: ItemListPresentationData(presentationData), icon: PresentationResourcesItemList.addPersonIcon(presentationData.theme), title: text, alwaysPlain: true, sectionId: 0, height: .compactPeerList, color: .accent, editing: false, action: {
                     addMemberAction()
                 })
-            case let .member(_, _, member):
+            case let .member(_, _, member, isHiddenLocked):
+                // D8: a hidden member's row stays (they are visibly in
+                // the group; removing it corrupts counts/admin), but
+                // presence/story are suppressed and tap/context/story/
+                // admin reveal actions are disabled while locked.
                 var labelColor = presentationData.theme.list.itemSecondaryTextColor
                 var labelBackground = false
                 let label: String?
@@ -138,12 +143,12 @@ private enum PeerMembersListEntry: Comparable, Identifiable {
                 let actions = availableActionsForMemberOfPeer(accountPeerId: context.account.peerId, peer: enclosingPeer, member: member)
                 
                 var options: [ItemListPeerItemRevealOption] = []
-                if actions.contains(.promote), case .channel = enclosingPeer {
+                if !isHiddenLocked, actions.contains(.promote), case .channel = enclosingPeer {
                     options.append(ItemListPeerItemRevealOption(type: .neutral, title: presentationData.strings.GroupInfo_ActionPromote, action: {
                         action(member, .promote)
                     }))
                 }
-                if actions.contains(.restrict) {
+                if !isHiddenLocked, actions.contains(.restrict) {
                     if case .channel = enclosingPeer {
                         options.append(ItemListPeerItemRevealOption(type: .warning, title: presentationData.strings.GroupInfo_ActionRestrict, action: {
                             action(member, .restrict)
@@ -155,7 +160,9 @@ private enum PeerMembersListEntry: Comparable, Identifiable {
                 }
             
                 var presence: EnginePeer.Presence
-                if member.peer.id == context.account.peerId {
+                if isHiddenLocked {
+                    presence = EnginePeer.Presence(status: .longTimeAgo, lastActivity: 0)
+                } else if member.peer.id == context.account.peerId {
                     presence = EnginePeer.Presence(status: .present(until: Int32.max), lastActivity: 0)
                 } else if let value = member.presence {
                     presence = EnginePeer.Presence(value)
@@ -199,7 +206,7 @@ private enum PeerMembersListEntry: Comparable, Identifiable {
                     index: nil,
                     header: nil,
                     hideBackground: true,
-                    action: member.peer.id == context.account.peerId && !canEditRank ? nil : { _ in
+                    action: isHiddenLocked || (member.peer.id == context.account.peerId && !canEditRank) ? nil : { _ in
                         if member.peer.id == context.account.peerId && canEditRank {
                             action(member, .editRank)
                         } else {
@@ -211,12 +218,12 @@ private enum PeerMembersListEntry: Comparable, Identifiable {
                     },
                     deletePeer: nil,
                     itemHighlighting: nil,
-                    contextAction: contextAction == nil ? nil : { node, gesture, _ in
+                    contextAction: isHiddenLocked || contextAction == nil ? nil : { node, gesture, _ in
                         contextAction?(member, node, gesture)
                     },
                     animationCache: context.animationCache,
                     animationRenderer: context.animationRenderer,
-                    storyStats: member.storyStats.flatMap { storyStats in
+                    storyStats: isHiddenLocked ? nil : member.storyStats.flatMap { storyStats in
                         return (
                             total: storyStats.totalCount,
                             unseen: storyStats.unseenCount,
@@ -225,7 +232,9 @@ private enum PeerMembersListEntry: Comparable, Identifiable {
                         )
                     },
                     openStories: { _, sourceNode in
-                        action(member, .openStories(sourceView: sourceNode.view))
+                        if !isHiddenLocked {
+                            action(member, .openStories(sourceView: sourceNode.view))
+                        }
                     }
                 )
                 
@@ -353,9 +362,10 @@ final class PeerInfoMembersPaneNode: ASDisplayNode, PeerInfoPaneNode {
         self.disposable = (combineLatest(queue: .mainQueue(),
             membersContext.state,
             self.presentationDataPromise.get(),
-            context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: peerId))
+            context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: peerId)),
+            sgHiddenChatsDidChangeSignal()
         )
-        |> deliverOnMainQueue).startStrict(next: { [weak self] state, presentationData, enclosingPeer in
+        |> deliverOnMainQueue).startStrict(next: { [weak self] state, presentationData, enclosingPeer, _ in
             guard let strongSelf = self, let enclosingPeer = enclosingPeer else {
                 return
             }
@@ -443,11 +453,17 @@ final class PeerInfoMembersPaneNode: ASDisplayNode, PeerInfoPaneNode {
     
     private func updateState(enclosingPeer: EnginePeer, state: PeerInfoMembersState, presentationData: PresentationData) {
         var entries: [PeerMembersListEntry] = []
-        if state.canAddMembers {
-            entries.append(.addMember(presentationData.theme, presentationData.strings.GroupInfo_AddParticipant))
-        }
-        for member in state.members {
-            entries.append(.member(theme: presentationData.theme, index: entries.count, member: member))
+        let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: self.context.account.id.int64)
+        let isUnlocked = HiddenChatPasscodeManager.shared.isSessionUnlocked
+        if hiddenPeerIds.contains(enclosingPeer.id.toInt64()) && !isUnlocked {
+            // Enclosing group itself is hidden: no member identity leaks.
+        } else {
+            if state.canAddMembers {
+                entries.append(.addMember(presentationData.theme, presentationData.strings.GroupInfo_AddParticipant))
+            }
+            for member in state.members {
+                entries.append(.member(theme: presentationData.theme, index: entries.count, member: member, isHiddenLocked: hiddenPeerIds.contains(member.id.toInt64()) && !isUnlocked))
+            }
         }
         
         let transaction = preparedTransition(from: self.currentEntries, to: entries, context: self.context, presentationData: presentationData, enclosingPeer: enclosingPeer, addMemberAction: { [weak self] in

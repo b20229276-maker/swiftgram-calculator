@@ -4,6 +4,7 @@ import SwiftSignalKit
 internal import TelegramApi
 import MtProtoKit
 import SGGhostTyping
+import SGGhostRead
 
 public struct PendingMessageStatus: Equatable {
     public struct Progress: Equatable {
@@ -2122,7 +2123,7 @@ public final class PendingMessageManager {
                             replyTo = .inputReplyToMessage(.init(flags: replyFlags, replyToMsgId: 0, topMsgId: nil, replyToPeerId: nil, quoteText: nil, quoteEntities: nil, quoteOffset: nil, monoforumPeerId: monoforumPeerId, todoItemId: nil, pollOption: nil, quoteRich: nil))
                         }
                     
-                        sendMessageRequest = network.request(Api.functions.messages.sendScreenshotNotification(peer: inputPeer, replyTo: replyTo, randomId: uniqueId))
+                        sendMessageRequest = GhostReadGate.shouldSendMessageContentsRead() ? network.request(Api.functions.messages.sendScreenshotNotification(peer: inputPeer, replyTo: replyTo, randomId: uniqueId)) : .single(.acknowledged)
                         |> map(NetworkRequestResult.result)
                     case .secretMedia:
                         assertionFailure()

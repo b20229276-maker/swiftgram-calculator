@@ -1,4 +1,5 @@
 import Foundation
+import SGHiddenChats // MARK: Swiftgram — hidden chats (D12/D13): recommended filtering
 import Postbox
 import SwiftSignalKit
 internal import TelegramApi
@@ -216,30 +217,33 @@ public struct RecommendedChannels: Equatable {
 
 func _internal_recommendedChannelPeerIds(account: Account, peerId: EnginePeer.Id?) -> Signal<[EnginePeer.Id]?, NoError> {
     let key = PostboxViewKey.cachedItem(entryId(peerId: peerId))
-    return account.postbox.combinedView(keys: [key])
-    |> mapToSignal { views -> Signal<[EnginePeer.Id]?, NoError> in
+    // D12/D13: hidden channels are never recommended; re-emit on hide/unhide.
+    return combineLatest(account.postbox.combinedView(keys: [key]), sgHiddenChatsDidChangeSignal())
+    |> mapToSignal { views, _ -> Signal<[EnginePeer.Id]?, NoError> in
         guard let cachedChannels = (views.views[key] as? CachedItemView)?.value?.get(CachedRecommendedChannels.self), !cachedChannels.peerIds.isEmpty else {
             return .single(nil)
         }
-        return .single(cachedChannels.peerIds)
+        let hidden = HiddenChatStore.filterPeerIdSet(accountId: account.id.int64)
+        return .single(cachedChannels.peerIds.filter { !hidden.contains($0.toInt64()) })
     }
 }
 
 func _internal_recommendedAppPeerIds(account: Account) -> Signal<[EnginePeer.Id]?, NoError> {
     let key = PostboxViewKey.cachedItem(appsEntryId())
-    return account.postbox.combinedView(keys: [key])
-    |> mapToSignal { views -> Signal<[EnginePeer.Id]?, NoError> in
+    return combineLatest(account.postbox.combinedView(keys: [key]), sgHiddenChatsDidChangeSignal())
+    |> mapToSignal { views, _ -> Signal<[EnginePeer.Id]?, NoError> in
         guard let cachedChannels = (views.views[key] as? CachedItemView)?.value?.get(CachedRecommendedChannels.self), !cachedChannels.peerIds.isEmpty else {
             return .single(nil)
         }
-        return .single(cachedChannels.peerIds)
+        let hidden = HiddenChatStore.filterPeerIdSet(accountId: account.id.int64)
+        return .single(cachedChannels.peerIds.filter { !hidden.contains($0.toInt64()) })
     }
 }
 
 func _internal_recommendedChannels(account: Account, peerId: EnginePeer.Id?) -> Signal<RecommendedChannels?, NoError> {
     let key = PostboxViewKey.cachedItem(entryId(peerId: peerId))
-    return account.postbox.combinedView(keys: [key])
-    |> mapToSignal { views -> Signal<RecommendedChannels?, NoError> in
+    return combineLatest(account.postbox.combinedView(keys: [key]), sgHiddenChatsDidChangeSignal())
+    |> mapToSignal { views, _ -> Signal<RecommendedChannels?, NoError> in
         guard let cachedChannels = (views.views[key] as? CachedItemView)?.value?.get(CachedRecommendedChannels.self) else {
             return .single(nil)
         }
@@ -253,8 +257,14 @@ func _internal_recommendedChannels(account: Account, peerId: EnginePeer.Id?) -> 
         return account.postbox.multiplePeersView(cachedChannels.peerIds)
         |> mapToSignal { view in
             return account.postbox.transaction { transaction -> RecommendedChannels? in
+                let hidden = HiddenChatStore.filterPeerIdSet(accountId: account.id.int64)
                 var channels: [RecommendedChannels.Channel] = []
+                var hiddenCount: Int32 = 0
                 for peerId in cachedChannels.peerIds {
+                    if hidden.contains(peerId.toInt64()) {
+                        hiddenCount += 1
+                        continue
+                    }
                     if let peer = view.peers[peerId] as? TelegramChannel, let cachedData = transaction.getPeerCachedData(peerId: peerId) as? CachedChannelData {
                         if case .member = peer.participationStatus {
                         } else {
@@ -262,7 +272,7 @@ func _internal_recommendedChannels(account: Account, peerId: EnginePeer.Id?) -> 
                         }
                     }
                 }
-                return RecommendedChannels(channels: channels, count: cachedChannels.count, isHidden: cachedChannels.isHidden)
+                return RecommendedChannels(channels: channels, count: max(Int32(channels.count), cachedChannels.count - hiddenCount), isHidden: cachedChannels.isHidden)
             }
         }
     }

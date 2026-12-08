@@ -12,6 +12,8 @@ swift_library(
     deps = [
         "//Swiftgram/SGAppGroupIdentifier:SGAppGroupIdentifier",
         "//Swiftgram/SGFavoriteMessages:SGFavoriteMessages",
+        "//Swiftgram/SGHiddenAccounts:SGHiddenAccounts",
+        "//Swiftgram/SGHiddenChats:SGHiddenChats",
         "//Swiftgram/SGLogging:SGLogging",
         "//Swiftgram/SGSimpleSettings:SGSimpleSettings",
     ],

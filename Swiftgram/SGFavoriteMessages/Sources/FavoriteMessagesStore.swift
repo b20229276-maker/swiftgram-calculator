@@ -93,7 +93,9 @@ public final class FavoriteMessagesStore {
         guard doc.schemaVersion >= 1, doc.schemaVersion <= schemaVersion else {
             return nil
         }
-        return doc
+        var clean = doc
+        clean.categories = Self.dedupedCategories(clean.categories)
+        return clean
     }
 
     private func persistLocked() {
@@ -268,7 +270,11 @@ public final class FavoriteMessagesStore {
     public func categoriesForMessage(_ message: FavoriteMessageRef) -> [FavoriteMessageCategory] {
         let doc = snapshot()
         guard let ids = doc.tags[message.stringKey] else { return [] }
-        let byId = Dictionary(uniqueKeysWithValues: doc.categories.map { ($0.id, $0) })
+        // uniquingKeysWith, never uniqueKeysWithValues (deep-04 M2): a
+        // document with duplicate category ids (hand-edited backup /
+        // corrupted store) must not trap. First occurrence wins, matching
+        // the dedupe in decodeDocument/replaceDocument below.
+        let byId = Dictionary(doc.categories.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return ids.compactMap { byId[$0] }.sorted { $0.sortOrder < $1.sortOrder }
     }
 
@@ -326,12 +332,21 @@ public final class FavoriteMessagesStore {
         }
     }
 
+    /// First occurrence of each category id wins; later duplicates are
+    /// dropped (deep-04 M2). Also drops empty ids, which can never be
+    /// referenced by a tag legitimately.
+    private static func dedupedCategories(_ categories: [FavoriteMessageCategory]) -> [FavoriteMessageCategory] {
+        var seen: Set<String> = []
+        return categories.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
+    }
+
     /// Replaces the whole document (backup restore entry point — see
     /// `FavoriteMessagesBackupSchema`). Tags pointing at unknown category
     /// ids are pruned; categories keep their ids.
     public func replaceDocument(_ newDocument: FavoriteMessagesDocument) {
         mutate { doc in
             var clean = newDocument
+            clean.categories = Self.dedupedCategories(clean.categories)
             let knownIds = Set(clean.categories.map(\.id))
             for key in clean.tags.keys {
                 clean.tags[key]?.removeAll { !knownIds.contains($0) }

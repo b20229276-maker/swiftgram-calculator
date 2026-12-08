@@ -1,4 +1,5 @@
 import Foundation
+import SGHiddenChats // MARK: Swiftgram — hidden chats (D7)
 import UIKit
 import Display
 import AsyncDisplayKit
@@ -78,7 +79,11 @@ private final class NotificationExceptionState : Equatable {
     }
 }
 
-private func notificationsExceptionEntries(presentationData: PresentationData, notificationSoundList: NotificationSoundList?, state: NotificationExceptionState, query: String? = nil, foundPeers: [EngineRenderedPeer] = []) -> [NotificationExceptionEntry] {
+private func notificationsExceptionEntries(presentationData: PresentationData, notificationSoundList: NotificationSoundList?, state: NotificationExceptionState, query: String? = nil, foundPeers: [EngineRenderedPeer] = [], accountId: Int64) -> [NotificationExceptionEntry] {
+    // D7: hidden peers are not named in existing exceptions or in
+    // add-exception search results; exception state is untouched and
+    // Remove All is suppressed when only hidden peers remain.
+    let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: accountId)
     var entries: [NotificationExceptionEntry] = []
     
     if !state.isSearchMode {
@@ -89,6 +94,9 @@ private func notificationsExceptionEntries(presentationData: PresentationData, n
     
     var index: Int = 0
     for (_, value) in state.mode.settings.filter({ (_, value) in
+        if hiddenPeerIds.contains(value.peer.id.toInt64()) {
+            return false
+        }
         if let query = query, !query.isEmpty {
             return !value.peer.displayTitle(strings: presentationData.strings, displayOrder: presentationData.nameDisplayOrder).lowercased().components(separatedBy: " ").filter { $0.hasPrefix(query.lowercased())}.isEmpty
         } else {
@@ -179,6 +187,9 @@ private func notificationsExceptionEntries(presentationData: PresentationData, n
     
     if state.isSearchMode {
         for renderedPeer in foundPeers {
+            if hiddenPeerIds.contains(renderedPeer.peerId.toInt64()) {
+                continue
+            }
             guard let peer = renderedPeer.chatMainPeer else {
                 continue
             }
@@ -754,7 +765,8 @@ final class NotificationExceptionsControllerNode: ViewControllerTracingNode {
                 ActionSheetButtonItem(title: presentationData.strings.Notification_Exceptions_DeleteAll, color: .destructive, action: { [weak actionSheet] in
                     actionSheet?.dismissAnimated()
                     
-                    let values = stateValue.with { $0.mode.settings.values }
+                    let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)
+                    let values = stateValue.with { $0.mode.settings.values.filter { !hiddenPeerIds.contains($0.peer.id.toInt64()) } }
                     let _ = (context.engine.peers.ensurePeersAreLocallyAvailable(peers: values.map { $0.peer })
                     |> deliverOnMainQueue).start(completed: {
                         updateNotificationsDisposable.set(nil)
@@ -794,11 +806,12 @@ final class NotificationExceptionsControllerNode: ViewControllerTracingNode {
 
         let previousEntriesHolder = Atomic<([NotificationExceptionEntry], PresentationTheme, PresentationStrings)?>(value: nil)
 
-        self.listDisposable = (combineLatest(context.sharedContext.presentationData, statePromise.get(), preferences, context.engine.peers.notificationSoundList()) |> deliverOnMainQueue).start(next: { [weak self] presentationData, state, prefs, notificationSoundList in
-            let entries = notificationsExceptionEntries(presentationData: presentationData, notificationSoundList: notificationSoundList, state: state)
+        self.listDisposable = (combineLatest(context.sharedContext.presentationData, statePromise.get(), preferences, context.engine.peers.notificationSoundList(), sgHiddenChatsDidChangeSignal()) |> deliverOnMainQueue).start(next: { [weak self] presentationData, state, prefs, notificationSoundList, _ in
+            let entries = notificationsExceptionEntries(presentationData: presentationData, notificationSoundList: notificationSoundList, state: state, accountId: context.account.id.int64)
             let previousEntriesAndPresentationData = previousEntriesHolder.swap((entries, presentationData.theme, presentationData.strings))
 
-            updateCanStartEditing(state.mode.peerIds.isEmpty ? nil : state.editing)
+            let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)
+            updateCanStartEditing(state.mode.peerIds.contains(where: { !hiddenPeerIds.contains($0.toInt64()) }) ? state.editing : nil)
             
             var animated = true
             if let _ = previousEntriesAndPresentationData {
@@ -1063,11 +1076,14 @@ private final class NotificationExceptionsSearchContainerNode: SearchDisplayCont
                     return items.map(EngineRenderedPeer.init)
                 }
             }
-            return combineLatest(context.sharedContext.presentationData, context.engine.peers.notificationSoundList(), stateAndPeers, preferences, contactsSignal)
+            return combineLatest(context.sharedContext.presentationData, context.engine.peers.notificationSoundList(), stateAndPeers, preferences, contactsSignal, sgHiddenChatsDidChangeSignal())
+            |> map { presentationData, notificationSoundList, stateAndPeers, preferences, contactsSignal, _ in
+                return (presentationData, notificationSoundList, stateAndPeers, preferences, contactsSignal)
+            }
         }
         self.searchDisposable.set((searchSignal
         |> deliverOnMainQueue).start(next: { [weak self] presentationData, notificationSoundList, state, prefs, foundPeers in
-            let entries = notificationsExceptionEntries(presentationData: presentationData, notificationSoundList: notificationSoundList, state: state.0, query: state.1, foundPeers: foundPeers)
+            let entries = notificationsExceptionEntries(presentationData: presentationData, notificationSoundList: notificationSoundList, state: state.0, query: state.1, foundPeers: foundPeers, accountId: context.account.id.int64)
             let previousEntriesAndPresentationData = previousEntriesHolder.swap((entries, presentationData.theme, presentationData.strings))
             
             let transition = preparedNotificationExceptionsSearchContainerTransition(presentationData: ItemListPresentationData(presentationData), from: previousEntriesAndPresentationData?.0 ?? [], to: entries, arguments: arguments, isSearching: state.1 != nil && !state.1!.isEmpty, forceUpdate: previousEntriesAndPresentationData?.1 !== presentationData.theme || previousEntriesAndPresentationData?.2 !== presentationData.strings)

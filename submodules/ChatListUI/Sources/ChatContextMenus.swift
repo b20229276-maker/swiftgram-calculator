@@ -625,7 +625,7 @@ func chatContextMenuItems(context: AccountContext, peerId: EnginePeer.Id, promoI
                             let accountId = context.account.id.int64
                             let peerIdValue = peerId.toInt64()
                             let store = HiddenChatStore(accountId: accountId, cryptor: HiddenChatPasscodeManager.shared.cryptor)
-                            let hideAction = HiddenChatHideActions.menuAction(forPeerIdValue: peerIdValue, store: store)
+                            let hideAction = HiddenChatHideActions.menuAction(forPeerIdValue: peerIdValue, store: store, accountPeerIdValue: context.account.peerId.toInt64())
                             items.append(.action(ContextMenuActionItem(text: hideAction.title, icon: { theme in
                                 return generateTintedImage(image: nil, color: theme.contextMenu.primaryColor)
                             }, action: { _, f in

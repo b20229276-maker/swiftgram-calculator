@@ -1,4 +1,5 @@
 import Foundation
+import SGHiddenChats // MARK: Swiftgram — hidden chats (D5): top-peers grid
 import UIKit
 import AsyncDisplayKit
 import Display
@@ -197,6 +198,7 @@ public final class ChatListSearchRecentPeersNode: ASDisplayNode {
     }
     
     public init(
+        accountId: Int64,
         accountPeerId: EnginePeer.Id,
         stateManager: AccountStateManager,
         energyUsageSettings: EnergyUsageSettings,
@@ -233,7 +235,26 @@ public final class ChatListSearchRecentPeersNode: ASDisplayNode {
         
         let peersDisposable = DisposableSet()
         
-        let recent: Signal<([EnginePeer], [EnginePeer.Id: (Int32, Bool)], [EnginePeer.Id : EnginePeer.Presence]), NoError> = _internal_recentPeers(accountPeerId: accountPeerId, postbox: stateManager.postbox)
+        // D5: this grid calls _internal_recentPeers directly, bypassing
+        // the filtered engine recentPeers(); filter here (share mode
+        // respects the H5 share-sheet opt-in) and re-emit on hide/unhide.
+        let recent: Signal<([EnginePeer], [EnginePeer.Id: (Int32, Bool)], [EnginePeer.Id : EnginePeer.Presence]), NoError> = combineLatest(
+            _internal_recentPeers(accountPeerId: accountPeerId, postbox: stateManager.postbox),
+            sgHiddenChatsDidChangeSignal()
+        )
+        |> map { value, _ in
+            switch value {
+            case let .peers(peers):
+                let hidden = HiddenChatStore.filterPeerIdSet(accountId: accountId)
+                if share {
+                    return .peers(peers.filter { HiddenChatFilter.isDialogVisible(peerIdValue: $0.id.toInt64(), hidden: hidden, context: .shareSheet, accountId: accountId) })
+                } else {
+                    return .peers(peers.filter { !hidden.contains($0.id.toInt64()) })
+                }
+            case .disabled:
+                return value
+            }
+        }
         |> filter { value -> Bool in
             switch value {
                 case .disabled:

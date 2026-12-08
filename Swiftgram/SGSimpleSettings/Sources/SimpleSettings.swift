@@ -8,10 +8,75 @@ public class SGSimpleSettings {
     
     public static let shared = SGSimpleSettings()
     
+    private var ghostDefaultsObserver: NSObjectProtocol?
+    
     private init() {
         setDefaultValues()
         migrate()
         preCacheValues()
+        // Audit 04-BUG-3 / 17-B1: raw writers in this process (settings
+        // backup restore / reset) write UserDefaults directly, behind the
+        // @UserDefault caches. Invalidate the ghost/story caches on any
+        // defaults change so typed reads (settings UI) follow the stored
+        // values without a relaunch. Enforcement gates additionally read
+        // live (see liveGhostBool below), which also covers other
+        // processes where this notification may not fire.
+        ghostDefaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.invalidateGhostFlagCaches()
+        }
+    }
+    
+    private func invalidateGhostFlagCaches() {
+        _ghostModeEnabled.invalidateCache()
+        _ghostSecretlyRead.invalidateCache()
+        _ghostHideOnlineStatus.invalidateCache()
+        _ghostHideTyping.invalidateCache()
+        _storyStealthMode.invalidateCache()
+        _canUseStealthMode.invalidateCache()
+    }
+    
+    // MARK: - Live (uncached) ghost/story flag reads — audit 17-B1
+    
+    /// Fresh read of a ghost flag from the app-group suite, bypassing the
+    /// @UserDefault cache. The group suite wins when it holds an explicit
+    /// value (the normal case after migration / toggle / backup restore);
+    /// otherwise `.standard` is consulted (pre-migration state, or the
+    /// suite was unreachable when the toggle was written and the typed
+    /// property fell back to `.standard`). An explicit group `false`
+    /// therefore overrides a stale standard `true` — no OR-pin
+    /// (audit 03 item 24) — while a flag that only exists in `.standard`
+    /// is still honoured fail-safe.
+    public static func liveGhostBool(for key: Keys) -> Bool {
+        if let groupDefaults = UserDefaults(suiteName: APP_GROUP_IDENTIFIER),
+           groupDefaults.object(forKey: key.rawValue) != nil {
+            return groupDefaults.bool(forKey: key.rawValue)
+        }
+        return UserDefaults.standard.bool(forKey: key.rawValue)
+    }
+    
+    public static var liveGhostModeEnabled: Bool { liveGhostBool(for: .ghostModeEnabled) }
+    public static var liveIsGhostSecretlyReadActive: Bool {
+        liveGhostBool(for: .ghostModeEnabled) && liveGhostBool(for: .ghostSecretlyRead)
+    }
+    public static var liveIsGhostHideOnlineActive: Bool {
+        liveGhostBool(for: .ghostModeEnabled) && liveGhostBool(for: .ghostHideOnlineStatus)
+    }
+    public static var liveIsGhostHideTypingActive: Bool {
+        liveGhostBool(for: .ghostModeEnabled) && liveGhostBool(for: .ghostHideTyping)
+    }
+    /// Story flags are stored in `.standard` (typed properties below);
+    /// read them raw so backup-restore writes are seen immediately.
+    /// `canUseStealthMode` defaults to `false` (audit 06-F4), matching the
+    /// server scheme, so a missing key correctly reads as unavailable.
+    public static var liveStoryStealthMode: Bool {
+        UserDefaults.standard.bool(forKey: Keys.storyStealthMode.rawValue)
+    }
+    public static var liveCanUseStealthMode: Bool {
+        UserDefaults.standard.bool(forKey: Keys.canUseStealthMode.rawValue)
     }
     
     private func setDefaultValues() {
@@ -39,7 +104,15 @@ public class SGSimpleSettings {
         // only set once the group suite was reachable, so a launch without
         // it retries the migration instead of skipping it forever.
         let ghostMigrationKey = "migrated_ghostFlagsToAppGroup"
-        if !Bundle.main.bundlePath.hasSuffix(".appex"), !UserDefaults.standard.bool(forKey: ghostMigrationKey), let groupUserDefaults = UserDefaults(suiteName: APP_GROUP_IDENTIFIER) {
+        // Calculator build (deep-03 H2): UserDefaults(suiteName:) is non-nil
+        // even when the app-group entitlement is missing, and writes to an
+        // unentitled suite are not persisted to the shared container. The
+        // migration below REMOVES the standard keys and sets the migrated
+        // flag, so running it against a void suite destroys the ghost
+        // flags permanently. Gate on the real entitlement test (container
+        // reachable); without it, leave source values untouched and retry
+        // on a later launch that has the group.
+        if !Bundle.main.bundlePath.hasSuffix(".appex"), !UserDefaults.standard.bool(forKey: ghostMigrationKey), sgAppGroupContainerIsAvailable(), let groupUserDefaults = UserDefaults(suiteName: APP_GROUP_IDENTIFIER) {
             for key in [Keys.ghostModeEnabled, Keys.ghostSecretlyRead, Keys.ghostHideOnlineStatus, Keys.ghostHideTyping] {
                 if groupUserDefaults.object(forKey: key.rawValue) == nil {
                     groupUserDefaults.set(UserDefaults.standard.bool(forKey: key.rawValue), forKey: key.rawValue)
@@ -50,7 +123,8 @@ public class SGSimpleSettings {
             SGLogger.shared.log("SGSimpleSettings", "Migrated ghost flags to app-group suite.")
         }
         let showRepostToStoryMigrationKey = "migrated_\(Keys.showRepostToStory.rawValue)"
-        if let groupUserDefaults = UserDefaults(suiteName: APP_GROUP_IDENTIFIER) {
+        // Same deep-03 H2 guard: do not mark migrated against a void suite.
+        if sgAppGroupContainerIsAvailable(), let groupUserDefaults = UserDefaults(suiteName: APP_GROUP_IDENTIFIER) {
             if !groupUserDefaults.bool(forKey: showRepostToStoryMigrationKey) {
                 self.showRepostToStoryV2 = self.showRepostToStory
                 groupUserDefaults.set(true, forKey: showRepostToStoryMigrationKey)
@@ -72,6 +146,93 @@ public class SGSimpleSettings {
             }
             UserDefaults.standard.set(true, forKey: chatListLinesMigrationKey)
         }
+
+        migrateLegacyDualStores()
+    }
+
+    /// Audit D10-02 (dual settings stores): `SGSimpleSettings` keys are now
+    /// the single source of truth for folder-tabs, download-manager,
+    /// Pro Forward and toast settings. The module stores
+    /// (`SGFolderTabSettingsStore`, `SGDownloadQueueController`,
+    /// `SGProForwardSettingsStore`) read/write these same
+    /// `UserDefaults.standard` keys directly, so a settings row, the
+    /// behaviour reader and the backup snapshot can never disagree.
+    /// This one-time migration copies any value left under the old
+    /// module-local `sg.*` keys into the unified keys and deletes the
+    /// old keys, so two live copies never exist. The old keys were never
+    /// written by any shipped UI (their `save()` had zero callers), so a
+    /// present legacy value can only be hand-set and wins over the
+    /// registered default. Raw writes are safe here: this runs from
+    /// `init` before `preCacheValues()`, so no typed cache for these
+    /// properties has been populated yet.
+    private func migrateLegacyDualStores() {
+        let defaults = UserDefaults.standard
+        let boolMap: [(legacy: String, key: Keys)] = [
+            ("sg.folderTabs.showOnBottom", .folderTabsShowOnBottom),
+            ("sg.folderTabs.hideTabs", .folderTabsHideTabs),
+            ("sg.folderTabs.hideOnScroll", .folderTabsHideOnScroll),
+            ("sg.folderTabs.changeOnSwipe", .folderTabsChangeOnSwipe),
+            ("sg.folderTabs.infiniteSwipe", .folderTabsInfiniteSwipe),
+            ("sg.folderTabs.mergeGroupsAndSupergroups", .folderTabsMergeGroupsAndSupergroups),
+            ("sg.proForward.hideNamesDefault", .proForwardHideNamesDefault),
+            ("sg.proForward.showDirectForwardButton", .proForwardShowDirectButton),
+            ("sg.proForward.confirmDirectForwarding", .proForwardConfirmDirect),
+        ]
+        for (legacy, key) in boolMap where defaults.object(forKey: legacy) != nil {
+            defaults.set(defaults.bool(forKey: legacy), forKey: key.rawValue)
+            defaults.removeObject(forKey: legacy)
+        }
+        let stringMap: [(legacy: String, key: Keys)] = [
+            ("sg.folderTabs.style", .folderTabsStyle),
+            ("sg.folderTabs.sortOrder", .folderTabsSortOrder),
+            ("sg.downloadManager.sortOrder", .downloadSortOrder),
+            ("sg.downloadManager.filter", .downloadListFilter),
+        ]
+        for (legacy, key) in stringMap where defaults.object(forKey: legacy) != nil {
+            if let value = defaults.string(forKey: legacy) {
+                defaults.set(value, forKey: key.rawValue)
+            }
+            defaults.removeObject(forKey: legacy)
+        }
+        if defaults.object(forKey: "sg.folderTabs.tabHeight") != nil {
+            defaults.set(defaults.double(forKey: "sg.folderTabs.tabHeight"), forKey: Keys.folderTabsHeight.rawValue)
+            defaults.removeObject(forKey: "sg.folderTabs.tabHeight")
+        }
+        if let legacyOrder = defaults.array(forKey: "sg.folderTabs.customOrder") {
+            // Legacy stored [NSNumber] folder ids; the unified key is
+            // [String] (backup stringArray). Non-numeric entries drop.
+            let order = legacyOrder.compactMap { ($0 as? NSNumber)?.int32Value }.map { String($0) }
+            defaults.set(order, forKey: Keys.folderTabsCustomOrder.rawValue)
+            defaults.removeObject(forKey: "sg.folderTabs.customOrder")
+        }
+        if let data = defaults.data(forKey: "sg.toastBanner.json") {
+            if let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                if let position = object["position"] as? String {
+                    defaults.set(position, forKey: Keys.toastBannerPosition.rawValue)
+                }
+                if let margin = object["margin"] as? NSNumber {
+                    defaults.set(margin.doubleValue, forKey: Keys.toastBannerMargin.rawValue)
+                }
+                if let type = object["type"] as? String {
+                    defaults.set(type, forKey: Keys.toastBannerType.rawValue)
+                }
+                if let timeout = object["timeoutSeconds"] as? NSNumber {
+                    defaults.set(timeout.doubleValue, forKey: Keys.toastBannerTimeoutSeconds.rawValue)
+                }
+            }
+            defaults.removeObject(forKey: "sg.toastBanner.json")
+        }
+        // Deleted dead keys (D10-14/D10-19): drop any stored values so a
+        // restored old backup cannot resurrect them.
+        for deadKey in ["toastBannerPaddingHorizontal", "toastBannerPaddingVertical", "toastBannerTextSize", "unreadCountOnlyUnmuted"] {
+            defaults.removeObject(forKey: deadKey)
+        }
+        // Audit D10-03 B3: notifications are permanently off and
+        // legacyNotificationsFix must never disable CallKit again (its
+        // CallKit term is removed; force the stored value false too, so
+        // a restored backup cannot re-arm any other reader).
+        defaults.set(false, forKey: Keys.legacyNotificationsFix.rawValue)
+        UserDefaults(suiteName: APP_GROUP_IDENTIFIER)?.set(false, forKey: Keys.legacyNotificationsFix.rawValue)
     }
     
     private func preCacheValues() {
@@ -167,12 +328,13 @@ public class SGSimpleSettings {
         case proForwardConfirmDirect
         case toastBannerPosition
         case toastBannerMargin
-        case toastBannerPaddingHorizontal
-        case toastBannerPaddingVertical
-        case toastBannerTextSize
+        // toastBannerPaddingHorizontal/Vertical/TextSize deleted
+        // (audit D10-14): the stock UndoOverlayController has no
+        // padding/font fields, so those keys could never take effect.
         case toastBannerType
         case toastBannerTimeoutSeconds
-        case unreadCountOnlyUnmuted
+        // unreadCountOnlyUnmuted deleted (audit D10-19): zero readers;
+        // stock filtered counters already implement count-only-unmuted.
         case contextShowReport
         case contextShowReply
         case contextShowPin
@@ -324,7 +486,7 @@ public class SGSimpleSettings {
         Keys.sendLargePhotos.rawValue: false,
         Keys.outgoingPhotoQuality.rawValue: 70,
         Keys.storyStealthMode.rawValue: false,
-        Keys.canUseStealthMode.rawValue: true,
+        Keys.canUseStealthMode.rawValue: false, // audit 06-F4: align with SGWebSettingsScheme storiesAvailable=false; server fetch grants it
         Keys.ghostModeEnabled.rawValue: false,
         Keys.ghostSecretlyRead.rawValue: false,
         Keys.ghostHideOnlineStatus.rawValue: false,
@@ -359,12 +521,8 @@ public class SGSimpleSettings {
         Keys.proForwardConfirmDirect.rawValue: true,
         Keys.toastBannerPosition.rawValue: "bottom",
         Keys.toastBannerMargin.rawValue: 16.0,
-        Keys.toastBannerPaddingHorizontal.rawValue: 16.0,
-        Keys.toastBannerPaddingVertical.rawValue: 12.0,
-        Keys.toastBannerTextSize.rawValue: 15.0,
         Keys.toastBannerType.rawValue: "info",
         Keys.toastBannerTimeoutSeconds.rawValue: 3.0,
-        Keys.unreadCountOnlyUnmuted.rawValue: true,
         Keys.contextShowReport.rawValue: true,
         Keys.contextShowReply.rawValue: true,
         Keys.contextShowPin.rawValue: true,
@@ -397,6 +555,7 @@ public class SGSimpleSettings {
         Keys.messageDoubleTapActionOutgoing.rawValue: MessageDoubleTapAction.default.rawValue,
         Keys.wideChannelPosts.rawValue: false,
         Keys.forceEmojiTab.rawValue: false,
+        Keys.forceBuiltInMic.rawValue: false,
         Keys.hideChannelBottomButton.rawValue: false,
         Keys.secondsInMessages.rawValue: false,
         Keys.forceSystemSharing.rawValue: false,
@@ -591,18 +750,10 @@ public class SGSimpleSettings {
     public var toastBannerPosition: String
     @UserDefault(key: Keys.toastBannerMargin.rawValue)
     public var toastBannerMargin: Double
-    @UserDefault(key: Keys.toastBannerPaddingHorizontal.rawValue)
-    public var toastBannerPaddingHorizontal: Double
-    @UserDefault(key: Keys.toastBannerPaddingVertical.rawValue)
-    public var toastBannerPaddingVertical: Double
-    @UserDefault(key: Keys.toastBannerTextSize.rawValue)
-    public var toastBannerTextSize: Double
     @UserDefault(key: Keys.toastBannerType.rawValue)
     public var toastBannerType: String
     @UserDefault(key: Keys.toastBannerTimeoutSeconds.rawValue)
     public var toastBannerTimeoutSeconds: Double
-    @UserDefault(key: Keys.unreadCountOnlyUnmuted.rawValue)
-    public var unreadCountOnlyUnmuted: Bool
 
     @UserDefault(key: Keys.contextShowReport.rawValue)
     public var contextShowReport: Bool

@@ -2,6 +2,7 @@
 import SGStrings
 import SGSimpleSettings
 import SGGhostRead
+import SGHiddenChats // MARK: Swiftgram — hidden chats central gate (audit deep-06 D1/D4)
 //
 
 import PasscodeCore
@@ -1097,6 +1098,15 @@ public final class AccountContextImpl: AccountContext {
         }
         // MARK: Swiftgram
         }
+        // MARK: Swiftgram — hidden chats (audit deep-06 D4): outgoing
+        // calls to a hidden/lock-flagged peer only from an unlocked
+        // session (e.g. inside the revealed chat); otherwise prompt
+        // first, cancel places no call and shows no caller identity
+        // in CallKit/Recents.
+        let confirmAndMakeCall = { [weak self] in
+        guard let self else {
+            return
+        }
         if SGSimpleSettings.shared.confirmCalls {
             let presentationData = self.sharedContext.currentPresentationData.with { $0 }
             self.sharedContext.mainWindow?.present(textAlertController(context: self, title: nil, text: isVideo ? i18n("CallConfirmation.Video.Title", presentationData.strings.baseLanguageCode) : i18n("CallConfirmation.Audio.Title", presentationData.strings.baseLanguageCode), actions: [TextAlertAction(type: .genericAction, title: presentationData.strings.Common_No, action: {}), TextAlertAction(type: .destructiveAction, title: presentationData.strings.Common_Yes, action: { [weak self] in
@@ -1108,9 +1118,20 @@ public final class AccountContextImpl: AccountContext {
         } else {
             makeCall()
         }
+        }
+        let presenter: UIViewController? = (self.sharedContext.mainWindow?.viewController as? NavigationController)?.viewControllers.last
+            ?? (self.sharedContext.mainWindow?.viewController as? UIViewController)
+        HiddenChatOpenGate.gateOpen(
+            peerIdValue: peerId.toInt64(),
+            accountId: self.account.id.int64,
+            accountPeerIdValue: self.account.peerId.toInt64(),
+            presenter: presenter
+        ) {
+            confirmAndMakeCall()
+        }
         //
     }
-    
+
     public func getAppConfigValue(_ key: String) -> Any? {
         if let data = self.currentAppConfiguration.with({ $0 }).data, let value = data[key] {
             return value

@@ -10,6 +10,7 @@ swift_library(
         "-warnings-as-errors",
     ],
     deps = [
+        "//Swiftgram/SGHiddenChats:SGHiddenChats", # MARK: Swiftgram — hidden chats (D2)
         "//submodules/AsyncDisplayKit:AsyncDisplayKit",
         "//submodules/TelegramUI/Components/MessageWidget/MessageWidgetStorage",
         "//submodules/Display:Display",

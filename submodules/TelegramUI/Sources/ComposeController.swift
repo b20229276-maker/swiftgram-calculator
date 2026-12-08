@@ -15,6 +15,7 @@ import SearchUI
 import TelegramPermissionsUI
 import AppBundle
 import DeviceAccess
+import SGHiddenChats // MARK: Swiftgram — hidden chats central gate (audit deep-06 D1)
 
 public class ComposeControllerImpl: ViewController, ComposeController {
     private let context: AccountContext
@@ -337,7 +338,19 @@ public class ComposeControllerImpl: ViewController, ComposeController {
     }
     
     private func openPeer(peerId: EnginePeer.Id) {
-        (self.navigationController as? NavigationController)?.replaceTopController(ChatControllerImpl(context: self.context, chatLocation: .peer(id: peerId)), animated: true)
+        // MARK: Swiftgram — hidden chats (audit deep-06 D1): compose /
+        // contact search builds the chat controller directly.
+        HiddenChatOpenGate.gateOpen(
+            peerIdValue: peerId.toInt64(),
+            accountId: self.context.account.id.int64,
+            accountPeerIdValue: self.context.account.peerId.toInt64(),
+            presenter: self
+        ) { [weak self] in
+            guard let self else {
+                return
+            }
+            (self.navigationController as? NavigationController)?.replaceTopController(ChatControllerImpl(context: self.context, chatLocation: .peer(id: peerId)), animated: true)
+        }
     }
     
     @objc private func cancelPressed() {

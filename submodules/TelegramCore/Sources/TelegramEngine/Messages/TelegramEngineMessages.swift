@@ -1,6 +1,7 @@
 import SGSimpleSettings // MARK: Swiftgram
 import SGStoryStealth // MARK: Swiftgram — story stealth (G5) + Hide Next Views (G6)
 import SGHiddenChats // MARK: Swiftgram — hidden chats (H1): chat-list / search filtering
+import SGGhostRead // MARK: Swiftgram — ghost secretly-read (G2)
 import Foundation
 import SwiftSignalKit
 import Postbox
@@ -20,13 +21,66 @@ extension EngineChatList.Item: HiddenChatFilter.HiddenChatDialogRepresentable {
     }
 }
 
+/// Audit 07-F1/F3: THE chat-list hidden filter, shared by the engine
+/// signal and the real UI path (`chatListViewForLocation`). Drops hidden
+/// items (main/archive/folder/pinned are all rows here), scrubs archive
+/// group rows (peer avatars, top message, unread count) and promo items.
+public extension EngineChatList {
+    func sgFilteringHiddenPeers(_ hidden: Set<Int64>) -> EngineChatList {
+        guard !hidden.isEmpty else {
+            return self
+        }
+        let groupItems: [GroupItem] = self.groupItems.compactMap { group in
+            let visibleItems = group.items.filter { !hidden.contains($0.peer.peerId.toInt64()) }
+            let hiddenUnread = group.items.filter { hidden.contains($0.peer.peerId.toInt64()) && $0.isUnread }.count
+            let topMessage: EngineMessage?
+            if let message = group.topMessage, hidden.contains(message.id.peerId.toInt64()) {
+                topMessage = nil
+            } else {
+                topMessage = group.topMessage
+            }
+            if visibleItems.isEmpty && topMessage == nil {
+                return nil
+            }
+            return GroupItem(
+                id: group.id,
+                topMessage: topMessage,
+                items: visibleItems,
+                unreadCount: max(0, group.unreadCount - hiddenUnread)
+            )
+        }
+        return EngineChatList(
+            items: self.items.filter { !hidden.contains($0.renderedPeer.peerId.toInt64()) },
+            groupItems: groupItems,
+            additionalItems: self.additionalItems.filter { !hidden.contains($0.item.renderedPeer.peerId.toInt64()) },
+            hasEarlier: self.hasEarlier,
+            hasLater: self.hasLater,
+            isLoading: self.isLoading
+        )
+    }
+}
+
+/// Re-emits whenever the hidden set changes, so live surfaces refresh
+/// on hide/unhide without waiting for a Postbox update (audit 07-F13).
+public func sgHiddenChatsDidChangeSignal() -> Signal<Void, NoError> {
+    return Signal { subscriber in
+        subscriber.putNext(())
+        let observer = NotificationCenter.default.addObserver(forName: HiddenChatStore.didChangeNotification, object: nil, queue: nil) { _ in
+            subscriber.putNext(())
+        }
+        return ActionDisposable {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+}
+
 // MARK: Swiftgram — hidden chats (H1, Worker 8).
 // Drops message-search rows that belong to a hidden chat (see
 // `searchMessages` above): a result row would leak the chat's existence,
 // title and a snippet. Also drops the matching read-state / thread-info
 // entries and reduces totalCount by the dropped rows.
 private func sgFilterHiddenMessages(result: SearchMessagesResult, state: SearchMessagesState, accountId: Int64) -> (SearchMessagesResult, SearchMessagesState) {
-    let hidden = HiddenChatStore(accountId: accountId).hiddenPeerIdSet()
+    let hidden = HiddenChatStore.filterPeerIdSet(accountId: accountId)
     guard !hidden.isEmpty else {
         return (result, state)
     }
@@ -39,7 +93,10 @@ private func sgFilterHiddenMessages(result: SearchMessagesResult, state: SearchM
         messages: visibleMessages,
         readStates: result.readStates.filter { !hidden.contains($0.key.toInt64()) },
         threadInfo: result.threadInfo.filter { !hidden.contains($0.key.peerId.toInt64()) },
-        totalCount: max(0, result.totalCount - Int32(dropped)),
+        // 07-F10: totalCount must not count hidden matches in
+        // unfetched pages; report visible-so-far. Callers paging on
+        // `completed` still advance via the unchanged state.
+        totalCount: Int32(visibleMessages.count),
         completed: result.completed
     ), state)
 }
@@ -279,7 +336,16 @@ public extension TelegramEngine {
         }
         
         public func getSearchMessageCount(location: SearchMessagesLocation, query: String) -> Signal<Int?, NoError> {
-            return _internal_getSearchMessageCount(account: self.account, location: location, query: query)
+            // Audit 07-F9: a global count would leak hidden matches.
+            switch location {
+            case .peer:
+                return _internal_getSearchMessageCount(account: self.account, location: location, query: query)
+            case .general, .sentMedia:
+                if HiddenChatStore.filterPeerIdSet(accountId: self.account.id.int64).isEmpty {
+                    return _internal_getSearchMessageCount(account: self.account, location: location, query: query)
+                }
+                return .single(nil)
+            }
         }
         
         public func searchHashtagPosts(hashtag: String, state: SearchMessagesState?, limit: Int32 = 100) -> Signal<(SearchMessagesResult, SearchMessagesState), NoError> {
@@ -666,41 +732,31 @@ public extension TelegramEngine {
 
         public func chatList(group: EngineChatList.Group, count: Int) -> Signal<EngineChatList, NoError> {
             let accountPeerId = self.account.peerId
-            // MARK: Swiftgram — hidden chats (H1, Worker 8): hidden dialogs
-            // never reach any chat-list UI. The hidden set is read per
-            // emission so hide/unhide takes effect without relaunch;
-            // HiddenChatStore posts didChangeNotification so the list
-            // reloads. Filtering here is the single choke point for the
-            // main list, archive and folders. Page-truncation caveat:
-            // filtering consumes `count` slots — a page with hidden chats
-            // shows fewer than `count` rows. Acceptable (hidden chats are
-            // few); do not "fix" it by over-fetching inside this signal.
-            let hiddenStore = HiddenChatStore(accountId: self.account.id.int64)
-            return self.account.postbox.tailChatListView(groupId: group._asGroup(), count: count, summaryComponents: ChatListEntrySummaryComponents())
-            |> map { view -> EngineChatList in
-                let list = EngineChatList(view.0, accountPeerId: accountPeerId)
-                // EngineChatList.items is `public let` (ChatList.swift:383),
-                // so the list is REBUILT through its public init, not
-                // mutated in place. Item peer accessor: `item.renderedPeer`
-                // is EngineRenderedPeer (ChatList.swift:152); its `peerId`
-                // is the chat's PeerId (see the conformance at the top of
-                // this file).
-                return EngineChatList(
-                    items: HiddenChatFilter.filteredDialogs(list.items, hidden: hiddenStore.hiddenPeerIdSet()),
-                    groupItems: list.groupItems,
-                    additionalItems: list.additionalItems,
-                    hasEarlier: list.hasEarlier,
-                    hasLater: list.hasLater,
-                    isLoading: list.isLoading
-                )
+            let accountId = self.account.id.int64
+            // Hidden dialogs never reach any chat-list UI. NOTE (07-F1):
+            // the main list UI does NOT use this signal; it filters in
+            // `chatListViewForLocation` via the same helper. This signal
+            // covers CallList/QuickShare/archive probes. Re-emits on
+            // hide/unhide (07-F13).
+            return combineLatest(
+                self.account.postbox.tailChatListView(groupId: group._asGroup(), count: count, summaryComponents: ChatListEntrySummaryComponents()),
+                sgHiddenChatsDidChangeSignal()
+            )
+            |> map { view, _ -> EngineChatList in
+                return EngineChatList(view.0, accountPeerId: accountPeerId)
+                    .sgFilteringHiddenPeers(HiddenChatStore.filterPeerIdSet(accountId: accountId))
             }
         }
 
         public func chatListPeers(group: EngineChatList.Group, filterPredicate: ChatListFilterPredicate?, count: Int) -> Signal<([EnginePeer], Bool), NoError> {
             return self.account.viewTracker.tailChatListView(groupId: group._asGroup(), filterPredicate: filterPredicate, count: count)
             |> map { view, _ in
+                let hidden = HiddenChatStore.filterPeerIdSet(accountId: self.account.id.int64)
                 let peers = view.entries.reversed().compactMap { entry -> EnginePeer? in
                     if case let .MessageEntry(data) = entry {
+                        if hidden.contains(data.renderedPeer.peerId.toInt64()) {
+                            return nil
+                        }
                         return data.renderedPeer.peer.flatMap(EnginePeer.init)
                     }
                     return nil
@@ -720,8 +776,12 @@ public extension TelegramEngine {
                     }
                     return (items, view.isLoading)
                 } else if let view = views.views[key] as? MessageHistorySavedMessagesIndexView {
+                    let hidden = HiddenChatStore.filterPeerIdSet(accountId: self.account.id.int64)
                     let items = view.items.reversed().compactMap { item -> (id: Int64, peer: EnginePeer?, data: MessageHistoryThreadData?)? in
                         guard let peer = item.peer else { return nil }
+                        if hidden.contains(peer.id.toInt64()) {
+                            return nil
+                        }
                         return (item.id, EnginePeer(peer), nil)
                     }
                     return (items, view.isLoading)
@@ -738,11 +798,21 @@ public extension TelegramEngine {
                 count: itemCount
             )
             |> map { view -> EngineCallList in
+                // Audit 07-F7: hidden chats' calls must not appear.
+                let hidden = HiddenChatStore.filterPeerIdSet(accountId: self.account.id.int64)
+                let visibleEntries = view.entries.filter { entry in
+                    switch entry {
+                    case let .message(message, _):
+                        return !hidden.contains(message.id.peerId.toInt64())
+                    case .hole:
+                        return true
+                    }
+                }
                 return EngineCallList(
-                    items: view.entries.map { entry -> EngineCallList.Item in
+                    items: visibleEntries.map { entry -> EngineCallList.Item in
                         switch entry {
                         case let .message(message, group):
-                            return .message(message: EngineMessage(message), group: group.map(EngineMessage.init))
+                            return .message(message: EngineMessage(message), group: group.filter { !hidden.contains($0.id.peerId.toInt64()) }.map(EngineMessage.init))
                         case let .hole(index):
                             return .hole(index)
                         }
@@ -1127,8 +1197,11 @@ public extension TelegramEngine {
         }
         
         public func unreadChatListPeerIds(groupId: EngineChatList.Group, filterPredicate: ChatListFilterPredicate?) -> Signal<[EnginePeer.Id], NoError> {
+            let accountId = self.account.id.int64
             return self.account.postbox.transaction { transaction -> [EnginePeer.Id] in
+                let hidden = HiddenChatStore.filterPeerIdSet(accountId: accountId)
                 return transaction.getUnreadChatListPeerIds(groupId: groupId._asGroup(), filterPredicate: filterPredicate, additionalFilter: nil, stopOnFirstMatch: false)
+                    .filter { !hidden.contains($0.toInt64()) }
             }
         }
         
@@ -2106,6 +2179,11 @@ public extension TelegramEngine {
         }
         
         public func reportPeerReadMetrics(peerId: EnginePeer.Id, metrics: [TelegramMessageReadMetric]) -> Signal<Never, NoError> {
+            // Ghost Mode G2 (audit 03 #18): per-message time-in-view
+            // metrics are a viewing report; suppress while secretly-read.
+            guard GhostReadGate.shouldMarkRead() else {
+                return .complete()
+            }
             return self.account.postbox.transaction { transaction -> Api.InputPeer? in
                 return transaction.getPeer(peerId).flatMap(apiInputPeer)
             }

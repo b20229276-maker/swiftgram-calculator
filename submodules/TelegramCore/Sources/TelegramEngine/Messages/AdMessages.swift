@@ -1,3 +1,4 @@
+import SGGhostRead // MARK: Swiftgram — Ghost Mode secretly-read (D9-04 sponsored reports)
 import Foundation
 import Postbox
 import SwiftSignalKit
@@ -480,6 +481,13 @@ private class AdMessagesHistoryContextImpl {
         if self.isActivated {
             return
         }
+        // D9-04: while secretly-read is on, do not even fetch sponsored
+        // messages (getSponsoredMessages is itself a passive-visibility
+        // report to the server/advertiser). isActivated stays false so a
+        // later activate() after ghost is turned off can still fetch.
+        guard GhostReadGate.shouldMarkRead() else {
+            return
+        }
         self.isActivated = true
         
         let peerId = self.peerId
@@ -590,6 +598,10 @@ private class AdMessagesHistoryContextImpl {
     }
 
     func markAsSeen(opaqueId: Data) {
+        // D9-04: no sponsored view report while secretly-read is on.
+        guard GhostReadGate.shouldMarkRead() else {
+            return
+        }
         let signal: Signal<Never, NoError> = self.account.network.request(Api.functions.messages.viewSponsoredMessage(randomId: Buffer(data: opaqueId)))
         |> `catch` { _ -> Signal<Api.Bool, NoError> in
             return .single(.boolFalse)
@@ -686,6 +698,10 @@ public class AdMessagesHistoryContext {
 
 
 func _internal_markAdAction(account: Account, opaqueId: Data, media: Bool, fullscreen: Bool) {
+    // D9-04: no sponsored click/action report while secretly-read is on.
+    guard GhostReadGate.shouldMarkRead() else {
+        return
+    }
     var flags: Int32 = 0
     if media {
         flags |= (1 << 0)
@@ -702,6 +718,10 @@ func _internal_markAdAction(account: Account, opaqueId: Data, media: Bool, fulls
 }
 
 func _internal_markAdAsSeen(account: Account, opaqueId: Data) {
+    // D9-04: no sponsored view report while secretly-read is on.
+    guard GhostReadGate.shouldMarkRead() else {
+        return
+    }
     let signal = account.network.request(Api.functions.messages.viewSponsoredMessage(randomId: Buffer(data: opaqueId)))
     |> `catch` { _ -> Signal<Api.Bool, NoError> in
         return .single(.boolFalse)

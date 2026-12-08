@@ -21,10 +21,25 @@ public class UserDefault<T> /*where T: AllowedUserDefaultTypes*/ {
     public let key: String
     public let userDefaults: UserDefaults
     private var cachedValue: T?
+    /// Guards `cachedValue` (deep-01 R1): `invalidateCache()` is called
+    /// from a `UserDefaults.didChangeNotification` observer on whichever
+    /// thread wrote the default, while reads/writes happen on any thread.
+    /// Never held across `userDefaults.set` — that posts the change
+    /// notification synchronously and would re-enter `invalidateCache()`.
+    private let cacheLock = NSLock()
     
     public init(key: String, userDefaults: UserDefaults = .standard) {
         self.key = key
         self.userDefaults = userDefaults
+    }
+    
+    /// Drop the in-process cache so the next read comes from UserDefaults.
+    /// Used when a raw writer (settings-backup restore / reset) changed the
+    /// stored value behind this wrapper (audit BUG-3 / 17-B1).
+    public func invalidateCache() {
+        cacheLock.lock()
+        cachedValue = nil
+        cacheLock.unlock()
     }
     
     public var wrappedValue: T {
@@ -33,26 +48,38 @@ public class UserDefault<T> /*where T: AllowedUserDefaultTypes*/ {
             SGtrace("UD.\(key)", what: "GET")
             #endif
             
+            cacheLock.lock()
+            defer { cacheLock.unlock() }
             if let strongCachedValue = cachedValue {
                 #if DEBUG && false
                 SGtrace("UD", what: "CACHED \(key) \(strongCachedValue)")
                 #endif
                 return strongCachedValue
             }
-            
-            cachedValue = readFromUserDefaults()
-            
+
+            // Held across the defaults read (which posts no notification)
+            // so a concurrent invalidate cannot be overwritten by a stale
+            // value read before it.
+            let value = readFromUserDefaults()
+            cachedValue = value
+
             #if DEBUG
-            SGtrace("UD.\(key)", what: "EXTRACTED: \(cachedValue!)")
+            SGtrace("UD.\(key)", what: "EXTRACTED: \(value)")
             #endif
-            return cachedValue!
+            return value
         }
         set {
-            cachedValue = newValue
-            #if DEBUG
-            SGtrace("UD.\(key)", what: "CACHE UPDATED \(cachedValue!)")
-            #endif
+            // Write defaults first, outside the lock: `set` posts
+            // `didChangeNotification` synchronously, and the observer's
+            // `invalidateCache()` needs the lock. Caching after the write
+            // also means the invalidation cannot clear the new value.
             userDefaults.set(newValue, forKey: key)
+            cacheLock.lock()
+            cachedValue = newValue
+            cacheLock.unlock()
+            #if DEBUG
+            SGtrace("UD.\(key)", what: "CACHE UPDATED \(newValue)")
+            #endif
         }
     }
     
@@ -63,9 +90,11 @@ public class UserDefault<T> /*where T: AllowedUserDefaultTypes*/ {
         case is String.Type:
             return (userDefaults.string(forKey: key) as! T)
         case is Int64.Type:
-            return (Int64(exactly: userDefaults.integer(forKey: key)) as! T)
+            // Clamping, never `exactly:` + force-cast (deep-04 H1): a
+            // restored out-of-range integer must not trap on every launch.
+            return (Int64(clamping: userDefaults.integer(forKey: key)) as! T)
         case is Int32.Type:
-            return (Int32(exactly: userDefaults.integer(forKey: key)) as! T)
+            return (Int32(clamping: userDefaults.integer(forKey: key)) as! T)
         case is Int.Type:
             return (userDefaults.integer(forKey: key) as! T)
         case is Double.Type:

@@ -623,7 +623,10 @@ private func notificationsAndSoundsEntries(authorizationStatus: AccessType, warn
     entries.append(.resetNotice(presentationData.theme, presentationData.strings.Notifications_ResetAllNotificationsHelp))
     
     // MARK: Swiftgram — notifications fully disabled: no permission row, no category/in-app/badge toggles are ever shown.
-    return [.permissionInfo(presentationData.theme, "Notifications Off", "Notifications are disabled in this version of the app.", false)]
+    // suppressed: true => no close (x) button, so there is no path to an
+    // "Enable" alert or to iOS Settings from this screen (audit D10-03 B1).
+    // Title/text use stock localised strings.
+    return [.permissionInfo(presentationData.theme, presentationData.strings.Notifications_Title, presentationData.strings.Notifications_Off, true)]
 }
 
 public func notificationsAndSoundsController(context: AccountContext, exceptionsList: NotificationExceptionsList?, focusOnItemTag: NotificationsAndSoundsEntryTag? = nil) -> ViewController {
@@ -643,12 +646,9 @@ public func notificationsAndSoundsController(context: AccountContext, exceptions
     }, soundSelectionDisposable: MetaDisposable(), authorizeNotifications: {
         // MARK: Swiftgram — notifications fully disabled: never authorize.
         }, suppressWarning: {
-        let presentationData = context.sharedContext.currentPresentationData.with { $0 }
-        presentControllerImpl?(textAlertController(context: context, title: presentationData.strings.Notifications_PermissionsSuppressWarningTitle, text: presentationData.strings.Notifications_PermissionsSuppressWarningText, actions: [TextAlertAction(type: .genericAction, title: presentationData.strings.Notifications_PermissionsKeepDisabled, action: {
-            ApplicationSpecificNotice.setPermissionWarning(accountManager: context.sharedContext.accountManager, permission: .notifications, value: Int32(Date().timeIntervalSince1970))
-        }), TextAlertAction(type: .defaultAction, title: presentationData.strings.Notifications_PermissionsEnable, action: {
-            context.sharedContext.applicationBindings.openSettings()
-        })]), nil)
+        // MARK: Swiftgram — notifications fully disabled: never offer to
+        // enable them (no alert, no iOS Settings deep link). Defence in
+        // depth alongside suppressed: true on the single row above.
     }, openPeerCategory: { category in
         _ = (notificationExceptions.get() |> take(1) |> deliverOnMainQueue).start(next: { (users, groups, channels, stories) in
             let mode: NotificationExceptionMode

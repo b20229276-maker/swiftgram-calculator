@@ -45,6 +45,8 @@ apple_resource_bundle(
 sgdeps = [
     "//Swiftgram/SGAppGroupIdentifier:SGAppGroupIdentifier",
     "//Swiftgram/SGGhostTyping:SGGhostTyping",
+    "//Swiftgram/SGHiddenChats:SGHiddenChats", # MARK: Swiftgram — hidden-peer call suppression (audit deep-06 D4)
+    "//Swiftgram/SGHiddenAccounts:SGHiddenAccounts", # MARK: Swiftgram — hidden/muted account call suppression (audit 09-B2)
 ]
 
 swift_library(

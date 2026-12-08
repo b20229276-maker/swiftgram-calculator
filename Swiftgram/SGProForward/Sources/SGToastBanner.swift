@@ -37,25 +37,23 @@ public enum SGToastBannerType: String, Codable, Equatable, CaseIterable {
     case action
 }
 
-/// Settings for the in-app toast/banner. Persisted as JSON inside
-/// `SGProForwardSettings` (see `SGProForwardSettingsStore`); the
-/// matching `SimpleSettings` keys are proposed for Worker 3 in
-/// `w15-SimpleSettings.patch.txt`.
+/// Settings for the in-app toast/banner. Persisted as the unified
+/// `SGSimpleSettings` toast scalar keys (see `SGProForwardSettingsStore`).
+///
+/// Android's toast padding/text-size are deliberately NOT modelled
+/// (audit D10-14): the stock `UndoOverlayController.Appearance` has no
+/// padding/font fields, so such settings could never take effect and
+/// must not ship as dead toggles. Margin maps to the overlay's
+/// `sideInset`, which doubles as the top offset for top banners; the
+/// bottom inset is additive on top of existing insets, not an absolute
+/// distance from the edge.
 public struct SGToastBannerSettings: Codable, Equatable {
     /// Top or bottom of the screen. Android: "Toast Notification to
     /// Bottom" (boolean) — modelled as a position so top is expressible.
     public var position: SGToastBannerPosition
-    /// Distance from the screen edge (safe area) in points.
-    /// Android: "Toast Notification Margin".
+    /// Overlay side inset in points (also the top offset for top
+    /// banners). Android: "Toast Notification Margin".
     public var margin: Double
-    /// Horizontal inset inside the banner in points.
-    /// Android: "Toast Notification Padding" (horizontal part).
-    public var paddingHorizontal: Double
-    /// Vertical inset inside the banner in points.
-    /// Android: "Toast Notification Padding" (vertical part).
-    public var paddingVertical: Double
-    /// Body text size in points. Android: "Toast Notification Text Size".
-    public var textSize: Double
     /// Default banner type. Android: "Toast Type".
     public var type: SGToastBannerType
     /// How long the banner stays on screen, in seconds. Stock undo
@@ -66,9 +64,6 @@ public struct SGToastBannerSettings: Codable, Equatable {
     public static let defaultSettings = SGToastBannerSettings(
         position: .bottom,
         margin: 16,
-        paddingHorizontal: 16,
-        paddingVertical: 12,
-        textSize: 15,
         type: .info,
         timeoutSeconds: 3.0
     )
@@ -76,17 +71,11 @@ public struct SGToastBannerSettings: Codable, Equatable {
     public init(
         position: SGToastBannerPosition = .bottom,
         margin: Double = 16,
-        paddingHorizontal: Double = 16,
-        paddingVertical: Double = 12,
-        textSize: Double = 15,
         type: SGToastBannerType = .info,
         timeoutSeconds: Double = 3.0
     ) {
         self.position = position
         self.margin = margin
-        self.paddingHorizontal = paddingHorizontal
-        self.paddingVertical = paddingVertical
-        self.textSize = textSize
         self.type = type
         self.timeoutSeconds = timeoutSeconds
     }
@@ -99,9 +88,6 @@ public struct SGToastBannerSettings: Codable, Equatable {
         return SGToastBannerSettings(
             position: position,
             margin: min(max(margin, 0), 64),
-            paddingHorizontal: min(max(paddingHorizontal, 0), 32),
-            paddingVertical: min(max(paddingVertical, 0), 32),
-            textSize: min(max(textSize, 11), 24),
             type: type,
             timeoutSeconds: min(max(timeoutSeconds, 1), 10)
         )
@@ -142,8 +128,8 @@ public struct SGToastBannerModel: Equatable {
 /// - Parameters:
 ///   - containerWidth / containerHeight: the presenting view's size.
 ///   - safeAreaTop / safeAreaBottom: the container's safe-area insets.
-///   - textHeight: the measured height of the banner text at
-///     `settings.textSize` (the caller measures with the real font).
+///   - textHeight: the measured height of the banner text (the caller
+///     measures with the real font; stock overlay owns padding/font).
 ///   - settings: banner settings (validated inside).
 public enum SGToastBannerLayout {
     public struct Rect: Equatable {
@@ -169,7 +155,8 @@ public enum SGToastBannerLayout {
         settings: SGToastBannerSettings
     ) -> Rect {
         let validated = settings.validated()
-        let bannerHeight = textHeight + validated.paddingVertical * 2
+        // Fixed vertical padding of the stock overlay; not a setting (D10-14).
+        let bannerHeight = textHeight + 24
         let width = max(0, containerWidth - validated.margin * 2)
         let x = validated.margin
         switch validated.position {

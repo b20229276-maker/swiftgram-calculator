@@ -44,17 +44,17 @@ public enum GhostTypingGate {
 
     /// True when Ghost Mode is on AND Hide Typing is on. This is the only
     /// condition under which any activity send is suppressed. Read live on
-    /// every call (the `@UserDefault` properties read `UserDefaults` on
-    /// access), so toggling the setting takes effect without relaunch —
-    /// including mid-typing: the next `requestActivity` sees the new value.
+    /// every call from the app-group suite, bypassing the `@UserDefault`
+    /// cache (audit 05-F1 / 17-B1: a long-lived extension process must not
+    /// keep acting on the value it first read), so toggling the setting
+    /// takes effect without relaunch — including mid-typing: the next
+    /// `requestActivity` sees the new value.
     public static var isHideTypingActive: Bool {
         if let overrideForTests {
             return overrideForTests
         }
-        // Worker 3 (landed): SGSimpleSettings.isGhostHideTypingActive
-        // (G1 master && G4 sub-toggle). Read the computed property, not
-        // the raw sub-toggles — see the header doc. (R2 fix.)
-        return SGSimpleSettings.shared.isGhostHideTypingActive
+        // G1 master && G4 sub-toggle, read live/uncached (05-F1).
+        return SGSimpleSettings.liveIsGhostHideTypingActive
     }
 
     /// Whether a `messages.setTyping` broadcast for this activity kind may

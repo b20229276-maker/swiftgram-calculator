@@ -1,4 +1,5 @@
 import Foundation
+import SGHiddenChats // MARK: Swiftgram — hidden chats (D7)
 import UIKit
 import Display
 import SwiftSignalKit
@@ -186,14 +187,17 @@ private struct BlockedPeersControllerState: Equatable {
     }
 }
 
-private func blockedPeersControllerEntries(presentationData: PresentationData, state: BlockedPeersControllerState, blockedPeersState: BlockedPeersContextState) -> [BlockedPeersEntry] {
+private func blockedPeersControllerEntries(presentationData: PresentationData, state: BlockedPeersControllerState, blockedPeersState: BlockedPeersContextState, accountId: Int64) -> [BlockedPeersEntry] {
     var entries: [BlockedPeersEntry] = []
-    
-    if !blockedPeersState.peers.isEmpty || !blockedPeersState.canLoadMore {
+
+    // D7: hidden blocked peers are not named; block state is untouched.
+    let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: accountId)
+    let visiblePeers = blockedPeersState.peers.filter { !hiddenPeerIds.contains($0.peerId.toInt64()) }
+    if !visiblePeers.isEmpty || !blockedPeersState.canLoadMore {
         entries.append(.add(presentationData.theme, presentationData.strings.BlockedUsers_BlockUser))
-        
+
         var index: Int32 = 0
-        for peer in blockedPeersState.peers {
+        for peer in visiblePeers {
             entries.append(.peerItem(index, presentationData.theme, presentationData.strings, presentationData.dateTimeFormat, presentationData.nameDisplayOrder, EnginePeer(peer.peer!), ItemListPeerItemEditing(editable: true, editing: state.editing, revealed: peer.peerId == state.peerIdWithRevealedOptions), state.removingPeerId != peer.peerId))
             index += 1
         }
@@ -273,11 +277,13 @@ public func blockedPeersController(context: AccountContext, blockedPeersContext:
     
     var previousState: BlockedPeersContextState?
     
-    let signal = combineLatest(context.sharedContext.presentationData, statePromise.get(), blockedPeersContext.state)
+    let signal = combineLatest(context.sharedContext.presentationData, statePromise.get(), blockedPeersContext.state, sgHiddenChatsDidChangeSignal())
     |> deliverOnMainQueue
-    |> map { presentationData, state, blockedPeersState -> (ItemListControllerState, (ItemListNodeState, Any)) in
+    |> map { presentationData, state, blockedPeersState, _ -> (ItemListControllerState, (ItemListNodeState, Any)) in
+        let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)
+        let visiblePeerCount = blockedPeersState.peers.filter { !hiddenPeerIds.contains($0.peerId.toInt64()) }.count
         var rightNavigationButton: ItemListNavigationButton?
-        if !blockedPeersState.peers.isEmpty {
+        if visiblePeerCount != 0 {
             if state.editing {
                 rightNavigationButton = ItemListNavigationButton(content: .icon(.done), style: .bold, enabled: true, staysInRow: true, action: {
                     updateState { state in
@@ -294,7 +300,7 @@ public func blockedPeersController(context: AccountContext, blockedPeersContext:
         }
         
         var emptyStateItem: ItemListControllerEmptyStateItem?
-        if blockedPeersState.peers.isEmpty && !blockedPeersState.canLoadMore {
+        if visiblePeerCount == 0 && !blockedPeersState.canLoadMore {
             emptyStateItem = ItemListTextEmptyStateItem(text: presentationData.strings.BlockedUsers_Info)
         }
         
@@ -302,7 +308,7 @@ public func blockedPeersController(context: AccountContext, blockedPeersContext:
         previousState = blockedPeersState
         
         let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text(presentationData.strings.BlockedUsers_Title), leftNavigationButton: nil, rightNavigationButton: rightNavigationButton, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back), animateChanges: true)
-        let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: blockedPeersControllerEntries(presentationData: presentationData, state: state, blockedPeersState: blockedPeersState), style: .blocks, emptyStateItem: emptyStateItem, animateChanges: previousStateValue != nil && previousStateValue!.peers.count >= blockedPeersState.peers.count, scrollEnabled: emptyStateItem == nil)
+        let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: blockedPeersControllerEntries(presentationData: presentationData, state: state, blockedPeersState: blockedPeersState, accountId: context.account.id.int64), style: .blocks, emptyStateItem: emptyStateItem, animateChanges: previousStateValue != nil && previousStateValue!.peers.count >= blockedPeersState.peers.count, scrollEnabled: emptyStateItem == nil)
         
         return (controllerState, (listState, arguments))
     }

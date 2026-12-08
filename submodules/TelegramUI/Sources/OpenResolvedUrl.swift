@@ -45,6 +45,7 @@ import AuthConfirmationScreen
 import OpenInExternalAppUI
 import CreateBotScreen
 import WalletSendScreen
+import SGHiddenChats // MARK: Swiftgram — hidden chats central gate (audit deep-06 D1)
 
 private func defaultNavigationForPeerId(_ peerId: EnginePeer.Id?, navigation: ChatControllerInteractionNavigateToPeer) -> ChatControllerInteractionNavigateToPeer {
     if case .default = navigation {
@@ -88,6 +89,56 @@ func openResolvedUrlImpl(
         updatedPresentationData = nil
     }
     let presentationData = updatedPresentationData?.initial ?? context.sharedContext.currentPresentationData.with { $0 }
+    // MARK: Swiftgram — hidden chats (audit deep-06 D1): deep-link /
+    // QR / t.me entry gate. Every resolved-URL case that names a peer
+    // is gated before any side effect (bot start, story, voice-chat
+    // join, gift, profile, chat): hidden or lock-flagged peer +
+    // locked session prompts for the passcode and re-enters here on
+    // success; cancel refuses silently. Cases with no resolvable peer
+    // yet (.join / .chatFolder invite previews) cannot be gated here
+    // and rely on their preview filtering (audit D16). The .share
+    // case resolves its peer later and is gated at continueWithPeer.
+    var gatedPeerIdValues: [Int64] = []
+    switch resolvedUrl {
+    case let .peer(peer, _):
+        if let peer {
+            gatedPeerIdValues = [peer.id.toInt64()]
+        }
+    case let .botStart(peer, _), let .noPaidMessagesToken(peer, _), let .channelMessage(peer, _, _):
+        gatedPeerIdValues = [peer.id.toInt64()]
+    case let .groupBotStart(peerId, _, _, _), let .gameStart(peerId, _),
+         let .joinVoiceChat(peerId, _), let .startAttach(peerId, _, _),
+         let .story(peerId, _), let .storyFolder(peerId, _),
+         let .giftCollection(peerId, _), let .createBot(peerId, _, _):
+        gatedPeerIdValues = [peerId.toInt64()]
+    case let .replyThreadMessage(replyThreadMessage, _):
+        gatedPeerIdValues = [replyThreadMessage.peerId.toInt64(), replyThreadMessage.threadId]
+    case let .replyThread(messageId):
+        gatedPeerIdValues = [messageId.peerId.toInt64()]
+    case let .boost(peerId, _, _), let .sendGift(peerId):
+        if let peerId {
+            gatedPeerIdValues = [peerId.toInt64()]
+        }
+    case let .messageLink(link):
+        if let link {
+            gatedPeerIdValues = [link.peer.id.toInt64()]
+        }
+    default:
+        break
+    }
+    if HiddenChatOpenGate.isBlocked(peerIdValues: gatedPeerIdValues,
+                                    accountId: context.account.id.int64,
+                                    accountPeerIdValue: context.account.peerId.toInt64()) {
+        HiddenChatOpenGate.gateOpen(
+            peerIdValues: gatedPeerIdValues,
+            accountId: context.account.id.int64,
+            accountPeerIdValue: context.account.peerId.toInt64(),
+            presenter: navigationController?.viewControllers.last
+        ) {
+            openResolvedUrlImpl(resolvedUrl, context: context, urlContext: urlContext, navigationController: navigationController, forceExternal: forceExternal, forceUpdate: forceUpdate, openPeer: openPeer, sendFile: sendFile, sendSticker: sendSticker, sendEmoji: sendEmoji, requestMessageActionUrlAuth: requestMessageActionUrlAuth, joinVoiceChat: joinVoiceChat, present: present, dismissInput: dismissInput, contentContext: contentContext, progress: progress, completion: completion)
+        }
+        return
+    }
     switch resolvedUrl {
         case let .externalUrl(url):
             context.sharedContext.openExternalUrl(context: context, urlContext: urlContext, url: url, forceExternal: forceExternal, presentationData: context.sharedContext.currentPresentationData.with { $0 }, navigationController: navigationController, dismissInput: dismissInput)
@@ -671,7 +722,7 @@ func openResolvedUrlImpl(
             })
             dismissInput()
         case let .share(url, text, to):
-            let continueWithPeer: (EnginePeer.Id, Int64?) -> Void = { [navigationController] peerId, threadId in
+            let continueWithPeerUngated: (EnginePeer.Id, Int64?) -> Void = { [navigationController] peerId, threadId in
                 let textInputState: ChatTextInputState?
                 if let text = text, !text.isEmpty {
                     if let url = url, !url.isEmpty {
@@ -718,7 +769,27 @@ func openResolvedUrlImpl(
 
                 updateControllers()
             }
-            
+            // MARK: Swiftgram — hidden chats (audit deep-06 D1): the
+            // share target is resolved after the entry gate above
+            // (username/phone lookup or picker), and the ungated body
+            // builds a ChatControllerImpl directly. Gate here so a
+            // share link to a hidden peer prompts instead of opening
+            // (and pre-filling) the hidden chat.
+            let continueWithPeer: (EnginePeer.Id, Int64?) -> Void = { peerId, threadId in
+                var gatedPeerIdValues = [peerId.toInt64()]
+                if let threadId {
+                    gatedPeerIdValues.append(threadId)
+                }
+                HiddenChatOpenGate.gateOpen(
+                    peerIdValues: gatedPeerIdValues,
+                    accountId: context.account.id.int64,
+                    accountPeerIdValue: context.account.peerId.toInt64(),
+                    presenter: navigationController?.viewControllers.last
+                ) {
+                    continueWithPeerUngated(peerId, threadId)
+                }
+            }
+
             if let to = to {
                 if to.hasPrefix("@") {
                     let _ = (context.engine.peers.resolvePeerByName(name: String(to[to.index(to.startIndex, offsetBy: 1)...]), referrer: nil)

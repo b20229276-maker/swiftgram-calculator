@@ -4,6 +4,7 @@ import SwiftSignalKit
 import CoreLocation
 import DeviceLocationManager
 import AccountContext
+import SGSimpleSettings // MARK: Swiftgram — Ghost Mode live-location stop (D9-02)
 
 public final class LiveLocationManagerImpl: LiveLocationManager {
     private let queue = Queue.mainQueue()
@@ -46,6 +47,18 @@ public final class LiveLocationManagerImpl: LiveLocationManager {
     private let editMessageDisposables = DisposableDict<EngineMessage.Id>()
     
     private var invalidationTimer: (SwiftSignalKit.Timer, Int32)?
+
+    // D9-02: observes ghost toggles so an in-progress live-location share is
+    // stopped the moment ghost is enabled, not only on the next coordinate.
+    private var ghostDefaultsObserver: NSObjectProtocol?
+
+    /// Ghost condition under which own live location must not broadcast:
+    /// hide-online (peer would see continuous movement while "offline") or
+    /// secretly-read (same peer-visible proof of activity). Live reads, so
+    /// toggles/backup-restore take effect without relaunch.
+    private static var isGhostLiveLocationBlockActive: Bool {
+        return SGSimpleSettings.liveIsGhostHideOnlineActive || SGSimpleSettings.liveIsGhostSecretlyReadActive
+    }
     
     public init(engine: TelegramEngine, locationManager: DeviceLocationManager, inForeground: Signal<Bool, NoError>) {
         self.engine = engine
@@ -125,6 +138,22 @@ public final class LiveLocationManagerImpl: LiveLocationManager {
             return .single(next) |> then(.complete() |> delay(4.0, queue: Queue.concurrentDefaultQueue()))
         }
         
+        // D9-02: stop any active share as soon as ghost is enabled. The
+        // stop goes through update(...) so the peer receives one final
+        // stop:true edit instead of a silently frozen pin, location polling
+        // is released, and the share does not resume when ghost is turned
+        // off — resuming requires the user to explicitly start a new share.
+        self.ghostDefaultsObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: nil) { [weak self] _ in
+            guard let strongSelf = self else {
+                return
+            }
+            strongSelf.queue.async {
+                if LiveLocationManagerImpl.isGhostLiveLocationBlockActive && !strongSelf.broadcastToMessageIds.isEmpty {
+                    strongSelf.update(broadcastToMessageIds: [:], stopMessageIds: strongSelf.stopMessageIds.union(strongSelf.broadcastToMessageIds.keys))
+                }
+            }
+        }
+
         self.updateCoordinateDisposable.set((throttledDeviceLocation
         |> deliverOn(self.queue)).start(next: { [weak self] location, heading in
             if let strongSelf = self {
@@ -144,10 +173,26 @@ public final class LiveLocationManagerImpl: LiveLocationManager {
         self.messagesDisposable?.dispose()
         self.editMessageDisposables.dispose()
         self.invalidationTimer?.0.invalidate()
+        if let ghostDefaultsObserver = self.ghostDefaultsObserver {
+            NotificationCenter.default.removeObserver(ghostDefaultsObserver)
+        }
     }
     
     private func update(broadcastToMessageIds: [EngineMessage.Id: Int32], stopMessageIds: Set<EngineMessage.Id>) {
         assert(self.queue.isCurrent())
+
+        // D9-02 backstop: whatever the source of this update (active-share
+        // subscription re-emitting before the stop edit lands, a share
+        // started on another device, an indefinite share from days ago),
+        // while ghost is on every broadcast id becomes a stop id. This also
+        // means a share cannot be (re)started while ghost is on; the user
+        // must turn ghost off and explicitly start a new share.
+        var broadcastToMessageIds = broadcastToMessageIds
+        var stopMessageIds = stopMessageIds
+        if LiveLocationManagerImpl.isGhostLiveLocationBlockActive && !broadcastToMessageIds.isEmpty {
+            stopMessageIds.formUnion(broadcastToMessageIds.keys)
+            broadcastToMessageIds = [:]
+        }
         
         if self.broadcastToMessageIds == broadcastToMessageIds && self.stopMessageIds == stopMessageIds {
             return
@@ -228,6 +273,16 @@ public final class LiveLocationManagerImpl: LiveLocationManager {
     
     private func updateDeviceCoordinate(_ coordinate: CLLocationCoordinate2D, accuracyRadius: Double, heading: Double?) {
         assert(self.queue.isCurrent())
+
+        // D9-02: never send a coordinate while ghost is on, even if a
+        // throttled location update was already in flight when the toggle
+        // flipped; convert the share to a final stop instead.
+        if LiveLocationManagerImpl.isGhostLiveLocationBlockActive {
+            if !self.broadcastToMessageIds.isEmpty {
+                self.update(broadcastToMessageIds: [:], stopMessageIds: self.stopMessageIds.union(self.broadcastToMessageIds.keys))
+            }
+            return
+        }
         
         let ids = self.broadcastToMessageIds
         let remainingIds = Atomic<Set<EngineMessage.Id>>(value: Set(ids.keys))

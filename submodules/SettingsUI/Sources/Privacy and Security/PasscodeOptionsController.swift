@@ -371,7 +371,11 @@ private func passcodeOptionsControllerEntries(context: AccountContext, presentat
             // is defined by the APK copy as an *alternative to* the PIN,
             // not a replacement for the lock (W11 Q2 default). Enrollment
             // state is the Keychain record itself — no mirrored flag.
-            let patternEnrolled = PatternLockStore(scope: .appLock).isEnrolled()
+            // Audit M3/C2: a corrupt/unreadable record (.unavailable)
+            // still counts as enrolled here so the remove row is offered
+            // and PIN-authenticated reset/remove can recover it, instead
+            // of silently reading as first-time setup.
+            let patternEnrolled = PatternLockStore(scope: .appLock).enrollmentState() != .notEnrolled
             entries.append(.patternLock(presentationData.theme, i18n("Settings.PatternLock", presentationData.strings.baseLanguageCode), patternEnrolled ? i18n("Settings.PatternLock.Enrolled", presentationData.strings.baseLanguageCode) : i18n("Settings.PatternLock.NotEnrolled", presentationData.strings.baseLanguageCode)))
             entries.append(.settingInfo(presentationData.theme, PatternLockStrings.besidesPinCode))
             if patternEnrolled {
@@ -465,6 +469,11 @@ public func passcodeOptionsController(context: AccountContext, focusOnItemTag: P
         refreshProtection(false)
     }))
     let accountId = context.account.id
+    /// Audit H1: set while a pattern enroll screen is pushed; invoked
+    /// when the settings session is revoked (background/lock/account
+    /// switch) so the in-flight pattern screen is popped and cannot
+    /// commit afterwards. Cleared when the pattern screen closes.
+    var patternSessionRevokedHandler: (() -> Void)?
     actionsDisposable.add((combineLatest(
         context.sharedContext.applicationBindings.applicationInForeground,
         context.sharedContext.appLockContext.isPasscodeLocked,
@@ -472,6 +481,7 @@ public func passcodeOptionsController(context: AccountContext, focusOnItemTag: P
     ) |> deliverOnMainQueue).start(next: { foreground, locked, current in
         sessionState.updateEnvironment(foreground: foreground, locked: locked, currentAccount: current)
         if !foreground || locked || !current {
+            patternSessionRevokedHandler?()
             activeBiometricContext?.invalidate()
             activeBiometricContext = nil
             biometricAuthenticationDisposable.set(nil)
@@ -634,6 +644,13 @@ public func passcodeOptionsController(context: AccountContext, focusOnItemTag: P
                 sessionState.replaceSession(session, generation: generation)
             }, completion: { reference in
                 guard sessionState.accepts(generation: generation) else { return }
+                // Audit H3: a pattern record cannot legitimately exist
+                // while the PIN is off (rows are PIN-gated), so any record
+                // found when a PIN is turned on is an orphan from before
+                // this fix and must not silently resurrect as a live
+                // unlock credential for the new PIN.
+                try? PatternLockStore(scope: .appLock).removePattern()
+                refreshPatternLockRows()
                 let _ = (passcodeOptionsDataPromise.get() |> take(1)).start(next: { data in
                     passcodeOptionsDataPromise.set(.single(data.withUpdatedAccessChallenge(accessChallengeData(reference: reference))))
                 })
@@ -642,7 +659,12 @@ public func passcodeOptionsController(context: AccountContext, focusOnItemTag: P
             return
         }
         let presentationData = context.sharedContext.currentPresentationData.with { $0 }
-        let alert = textAlertController(context: context, title: presentationData.strings.PasscodeSettings_TurnPasscodeOff, text: current.enabled ? presentationData.strings.PasscodeSettings_TurnOffWalletProtectionWarning : presentationData.strings.PasscodeSettings_TurnPasscodeOff, actions: [
+        // Audit H3: turning the PIN off also removes the pattern (it is
+        // an alternative to the PIN, not a standalone lock); say so in
+        // the confirmation when one is enrolled/unreadable.
+        let turnOffBaseText = current.enabled ? presentationData.strings.PasscodeSettings_TurnOffWalletProtectionWarning : presentationData.strings.PasscodeSettings_TurnPasscodeOff
+        let turnOffText = PatternLockStore(scope: .appLock).enrollmentState() != .notEnrolled ? turnOffBaseText + "\n\n" + PatternLockStrings.turnOffAlsoRemovesPattern : turnOffBaseText
+        let alert = textAlertController(context: context, title: presentationData.strings.PasscodeSettings_TurnPasscodeOff, text: turnOffText, actions: [
             TextAlertAction(type: .genericAction, title: presentationData.strings.Common_Cancel, action: {}),
             TextAlertAction(type: .destructiveAction, title: presentationData.strings.PasscodeSettings_TurnPasscodeOff, action: {
                 guard sessionState.accepts(generation: generation), let operation = sessionState.beginOperation() else { return }
@@ -661,10 +683,23 @@ public func passcodeOptionsController(context: AccountContext, focusOnItemTag: P
                     }
                     DispatchQueue.global(qos: .userInitiated).async {
                         let result = Result { try PasscodeCredentialStore.shared.disablePasscode(session: session) }
+                        if case .success = result {
+                            // Audit H3: do not leave a live pattern
+                            // credential bound to a PIN that no longer
+                            // exists. Done here, not only in the UI
+                            // callback, so it happens even if this
+                            // screen goes away; retried below.
+                            try? PatternLockStore(scope: .appLock).removePattern()
+                        }
                         let _ = (context.sharedContext.accountManager.transaction { transaction -> PostboxAccessChallengeData in
                             transaction.getAccessChallengeData()
                         } |> deliverOnMainQueue).start(next: { challenge in
                             guard sessionState.accepts(operation: operation), isControllerAvailable() else { return }
+                            if case .success = result, case .none = challenge {
+                                // Audit H3 retry (idempotent).
+                                try? PatternLockStore(scope: .appLock).removePattern()
+                                refreshPatternLockRows()
+                            }
                             sessionState.finish(operation: operation)
                             if case .none = challenge { sessionState.invalidate() }
                             updateState()
@@ -787,11 +822,13 @@ public func passcodeOptionsController(context: AccountContext, focusOnItemTag: P
     }, changeWalletProtection: { biometrics, enabled in
         changeWalletProtection(biometrics, enabled)
     }, changePatternLock: {
-        // Enroll (no pattern yet) or change (current pattern verified
-        // first, inside the pattern screen) the app-lock pattern.
-        // Runs under the settings session, exactly like changePasscode:
-        // the current PIN is authenticated first, and the pattern screen
-        // is only pushed while that session is valid.
+        // Enroll or reset the app-lock pattern (audit C2). This runs
+        // under the settings session, exactly like changePasscode: the
+        // current PIN is authenticated first. The current pattern is
+        // deliberately NOT required: the PIN session has already proven
+        // PIN knowledge, and requiring the pattern made a forgotten (or
+        // corrupt-record) pattern impossible to ever change. Hidden
+        // chats remain PIN-only and are unaffected.
         guard let operation = sessionState.beginOperation() else { return }
         let finish: (Error?) -> Void = { error in
             guard sessionState.accepts(operation: operation) else { return }
@@ -799,28 +836,55 @@ public func passcodeOptionsController(context: AccountContext, focusOnItemTag: P
             updateState()
             if let error, (error as? PasscodeError) != .cancelled { presentProtectionError() }
         }
-        withSettingsSession(operation: operation, proceed: { _, authenticationController in
+        withSettingsSession(operation: operation, proceed: { session, authenticationController in
+            guard sessionState.accepts(operation: operation) else { return }
             weak var patternController: PatternLockViewController?
-            let enrolled = PatternLockStore(scope: .appLock).isEnrolled()
             let delegate = SGPatternLockSettingsDelegate()
             patternLockDelegate = delegate
-            // Dismiss helper shared by the set/cancel paths: finish the
-            // operation, rebuild the rows (enrollment state changed),
-            // pop the pattern screen, release the delegate.
-            let dismissPattern: () -> Void = { [weak patternController] in
-                guard let patternController, patternController.navigationController?.topViewController === patternController else { return }
+            // Dismiss helper shared by the set/cancel/revocation paths:
+            // unconditionally finish the operation, rebuild the rows,
+            // remove the pattern screen from the stack, and release the
+            // delegate/handler (audit H1; previously an early return
+            // when the pattern screen was not top left the operation
+            // open until session invalidation).
+            let dismissPattern: (Bool) -> Void = { [weak patternController] animated in
                 sessionState.finish(operation: operation)
                 updateState()
                 refreshPatternLockRows()
-                popControllerImpl?()
+                if let patternController, let navigation = patternController.navigationController {
+                    if navigation.topViewController === patternController {
+                        let _ = navigation.popViewController(animated: animated)
+                    } else if navigation.viewControllers.contains(where: { $0 === patternController }) {
+                        navigation.setViewControllers(navigation.viewControllers.filter { $0 !== patternController }, animated: false)
+                    }
+                }
                 patternLockDelegate = nil
+                patternSessionRevokedHandler = nil
             }
-            delegate.onSetPattern = { dismissPattern() }
-            delegate.onCancel = { dismissPattern() }
+            delegate.onSetPattern = { dismissPattern(true) }
+            delegate.onCancel = { dismissPattern(true) }
             delegate.onUnlock = {}
             delegate.onRequestPin = {}
-            let controller = PatternLockViewController(scope: .appLock, mode: enrolled ? .change : .setup)
+            // Audit H1: pop/abort the in-flight enrollment the moment
+            // the settings session is revoked.
+            patternSessionRevokedHandler = { dismissPattern(false) }
+            // Always .setup (audit C2): PIN-authenticated reset replaces
+            // any existing/corrupt record without the old pattern.
+            let controller = PatternLockViewController(scope: .appLock, mode: .setup)
             controller.delegate = delegate
+            // Audit H1: re-validate at commit time. The pattern screen
+            // runs this check and the store write as one main-queue
+            // unit, so revocation/expiry between push and commit blocks
+            // the write.
+            controller.shouldCommitPatternChange = {
+                guard sessionState.accepts(operation: operation) else { return false }
+                do {
+                    try PasscodeCredentialStore.shared.validate(session, scope: .settings)
+                    return true
+                } catch {
+                    return false
+                }
+            }
             patternController = controller
             if let authenticationController,
                let navigation = authenticationController.navigationController as? NavigationController {
@@ -834,10 +898,12 @@ public func passcodeOptionsController(context: AccountContext, focusOnItemTag: P
             }
         }, failed: finish)
     }, removePatternLock: {
-        // Removal requires authentication: verify the current pattern
-        // first (failures count toward the pattern cooldown), then
-        // remove. Never call `removePattern()` from an unauthenticated
-        // tap — the store deliberately does not authenticate.
+        // PIN-authenticated removal (audit C2/C3): confirm, authenticate
+        // with the settings PIN session, then remove directly. The
+        // current pattern is deliberately NOT required — requiring it
+        // made a forgotten pattern, or one with a corrupt attempts
+        // record, permanently unremovable. Never call `removePattern()`
+        // without the settings session; the store does not authenticate.
         guard let operation = sessionState.beginOperation() else { return }
         let finish: (Error?) -> Void = { error in
             guard sessionState.accepts(operation: operation) else { return }
@@ -845,46 +911,52 @@ public func passcodeOptionsController(context: AccountContext, focusOnItemTag: P
             updateState()
             if let error, (error as? PasscodeError) != .cancelled { presentProtectionError() }
         }
-        withSettingsSession(operation: operation, proceed: { _, authenticationController in
-            weak var patternController: PatternLockViewController?
-            let delegate = SGPatternLockSettingsDelegate()
-            patternLockDelegate = delegate
-            let dismissPattern: () -> Void = { [weak patternController] in
-                guard let patternController, patternController.navigationController?.topViewController === patternController else { return }
-                sessionState.finish(operation: operation)
-                updateState()
-                refreshPatternLockRows()
-                popControllerImpl?()
-                patternLockDelegate = nil
-            }
-            delegate.onUnlock = { [weak patternController] in
-                // Authenticated via the current pattern: remove it.
-                do {
-                    try PatternLockStore(scope: .appLock).removePattern()
-                } catch {
-                    // Keychain removal failed: leave the row as-is; the
-                    // user can retry. (Rare; surfaced here rather than
-                    // hidden so the Mac pass can check it.)
-                }
-                dismissPattern()
-            }
-            delegate.onCancel = { dismissPattern() }
-            delegate.onSetPattern = {}
-            delegate.onRequestPin = {}
-            // `allowsCancel: true` shows the cancel button (verify mode
-            // has none by default); `showsPinAlternative: false` — the
-            // user already authenticated with the PIN to get here, and
-            // there is no stock PIN-entry host wired for this screen.
-            let controller = PatternLockViewController(scope: .appLock, mode: .verify, allowsCancel: true, showsPinAlternative: false)
-            controller.delegate = delegate
-            patternController = controller
-            if let authenticationController,
-               let navigation = authenticationController.navigationController as? NavigationController {
-                navigation.setViewControllers(navigation.viewControllers.dropLast() + [controller], animated: true)
-            } else {
-                pushUIKitControllerImpl?(controller)
-            }
-        }, failed: finish)
+        let presentationData = context.sharedContext.currentPresentationData.with { $0 }
+        let alert = textAlertController(context: context, title: i18n("Settings.PatternLock.Remove", presentationData.strings.baseLanguageCode), text: PatternLockStrings.removePatternConfirmation, actions: [
+            TextAlertAction(type: .genericAction, title: presentationData.strings.Common_Cancel, action: {
+                finish(nil)
+            }),
+            TextAlertAction(type: .destructiveAction, title: PatternLockStrings.removePattern, action: {
+                withSettingsSession(operation: operation, proceed: { session, authenticationController in
+                    if let authenticationController,
+                       let navigation = authenticationController.navigationController as? NavigationController {
+                        let _ = navigation.popViewController(animated: true)
+                    }
+                    // Audit H1: re-validate immediately before the
+                    // destructive commit; a revoked/expired session
+                    // aborts without removing anything.
+                    guard sessionState.accepts(operation: operation) else {
+                        refreshPatternLockRows()
+                        return
+                    }
+                    do {
+                        try PasscodeCredentialStore.shared.validate(session, scope: .settings)
+                    } catch {
+                        sessionState.finish(operation: operation)
+                        updateState()
+                        refreshPatternLockRows()
+                        return
+                    }
+                    var removalFailed = false
+                    do {
+                        try PatternLockStore(scope: .appLock).removePattern()
+                    } catch {
+                        removalFailed = true
+                    }
+                    sessionState.finish(operation: operation)
+                    updateState()
+                    refreshPatternLockRows()
+                    if removalFailed {
+                        // Surface failure instead of silently dismissing
+                        // as success (audit M2); the row still reads
+                        // Enrolled and removal can be retried.
+                        let strings = context.sharedContext.currentPresentationData.with { $0 }.strings
+                        presentControllerImpl?(textAlertController(context: context, title: nil, text: PatternLockStrings.patternUnavailable, actions: [TextAlertAction(type: .defaultAction, title: strings.Common_OK, action: {})]), ViewControllerPresentationArguments(presentationAnimation: .modalSheet))
+                    }
+                }, failed: finish)
+            })
+        ])
+        presentControllerImpl?(alert, nil)
     })
     
     let signal = combineLatest(context.sharedContext.presentationData, statePromise.get(), passcodeOptionsDataPromise.get()) |> deliverOnMainQueue

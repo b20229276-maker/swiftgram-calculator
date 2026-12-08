@@ -26,6 +26,13 @@ public enum CalculatorEvaluatorError: Error, Equatable {
 public struct CalculatorEvaluator {
     private let chars: [Character]
     private var index: Int = 0
+    /// Recursion depth of `unary()`/`atom()` (deep-04 M1): a sign run or
+    /// parenthesis nest recurses once per character, so cap it well below
+    /// any stack limit. 64 is far beyond anything the keypad (32-char
+    /// input cap) can produce; it protects future/programmatic callers.
+    private var depth: Int = 0
+    private static let maxDepth = 64
+    private static let maxLength = 4096
 
     public init(_ input: String) {
         let normalized = input
@@ -37,6 +44,9 @@ public struct CalculatorEvaluator {
     }
 
     public mutating func parse() throws -> Double {
+        guard chars.count <= Self.maxLength else {
+            throw CalculatorEvaluatorError.bad
+        }
         let value = try expr()
         if index < chars.count {
             throw CalculatorEvaluatorError.bad
@@ -80,6 +90,11 @@ public struct CalculatorEvaluator {
     }
 
     private mutating func unary() throws -> Double {
+        depth += 1
+        defer { depth -= 1 }
+        guard depth <= Self.maxDepth else {
+            throw CalculatorEvaluatorError.bad
+        }
         if index < chars.count && chars[index] == "-" {
             index += 1
             return -(try unary())
@@ -101,6 +116,11 @@ public struct CalculatorEvaluator {
     }
 
     private mutating func atom() throws -> Double {
+        depth += 1
+        defer { depth -= 1 }
+        guard depth <= Self.maxDepth else {
+            throw CalculatorEvaluatorError.bad
+        }
         if index < chars.count && chars[index] == "(" {
             index += 1
             let value = try expr()

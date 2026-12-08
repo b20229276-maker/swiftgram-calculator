@@ -1,3 +1,4 @@
+import SGGhostTyping // MARK: Swiftgram — Ghost Mode hide-typing (D9-06 draft sync)
 import Foundation
 import Postbox
 import SwiftSignalKit
@@ -151,6 +152,20 @@ func managedSynchronizeChatInputStateOperations(postbox: Postbox, network: Netwo
 }
 
 private func synchronizeChatInputState(transaction: Transaction, postbox: Postbox, network: Network, messageMediaPreuploadManager: MessageMediaPreuploadManager, auxiliaryMethods: AccountAuxiliaryMethods, helper: Atomic<ManagedSynchronizeChatInputStateOperationsHelper>, peerId: PeerId, threadId: Int64?, operation: SynchronizeChatInputStateOperation) -> Signal<Void, NoError> {
+    // D9-06: while hide-typing is on, keep the draft local only — skip the
+    // cloud saveDraft (text/entities/reply-quote/suggested-post/rich
+    // content) and skip rich-draft media pre-upload. The local draft in
+    // StoredPeerChatInterfaceState is untouched, so composing continues
+    // normally and the next draft edit after ghost-off syncs the then-
+    // current draft. Clearing peer media needs also releases any pre-upload
+    // holder started before ghost was enabled. Returning .complete() lets
+    // the caller remove this operation-log entry as usual.
+    if GhostTypingGate.isHideTypingActive {
+        helper.with { helperValue in
+            helperValue.updatePeerMediaNeeds(peerId: peerId, media: [], network: network, postbox: postbox, messageMediaPreuploadManager: messageMediaPreuploadManager)
+        }
+        return .complete()
+    }
     var inputState: SynchronizeableChatInputState?
     let peerChatInterfaceState: StoredPeerChatInterfaceState?
     if let threadId {

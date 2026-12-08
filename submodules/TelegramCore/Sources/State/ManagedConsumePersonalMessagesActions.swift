@@ -4,6 +4,24 @@ import SwiftSignalKit
 internal import TelegramApi
 import MtProtoKit
 import CryptoUtils
+import SGGhostRead
+
+// Ghost Mode G2 (audit 03 #11): send-side gate. Operations queued before
+// ghost was enabled (or persisted across relaunch) must not flush while
+// secretly-read is on. Deferral is a delayed re-check, NOT completion:
+// these managers delete the log entry / pending action when the signal
+// completes, so completing here would silently drop the receipt instead
+// of delivering it after ghost is turned off (same semantics as the
+// SynchronizePeerReadState 60 s retry). The entry stays in the log and
+// the helper keeps its disposable, so no duplicate operation starts.
+private func ghostReadDeferredSignal(_ work: @escaping () -> Signal<Void, NoError>) -> Signal<Void, NoError> {
+    if GhostReadGate.shouldSendMessageContentsRead() {
+        return work()
+    }
+    return Signal<Void, NoError>.complete()
+        |> delay(60.0, queue: Queue.concurrentDefaultQueue())
+        |> then(deferred { ghostReadDeferredSignal(work) })
+}
 
 private struct Md5Hash: Hashable {
     public let data: Data
@@ -145,7 +163,7 @@ func managedConsumePersonalMessagesActions(postbox: Postbox, network: Network, s
             }
             
             for (entry, disposable) in beginOperations {
-                let signal = withTakenAction(postbox: postbox, type: .consumeUnseenPersonalMessage, actionType: ConsumePersonalMessageAction.self, id: entry.id, { transaction, entry -> Signal<Void, NoError> in
+                let signal = ghostReadDeferredSignal { withTakenAction(postbox: postbox, type: .consumeUnseenPersonalMessage, actionType: ConsumePersonalMessageAction.self, id: entry.id, { transaction, entry -> Signal<Void, NoError> in
                     if let entry = entry {
                         if let _ = entry.action as? ConsumePersonalMessageAction {
                             return synchronizeConsumeMessageContents(transaction: transaction, postbox: postbox, network: network, stateManager: stateManager, id: entry.id)
@@ -157,7 +175,7 @@ func managedConsumePersonalMessagesActions(postbox: Postbox, network: Network, s
                 })
                 |> then(postbox.transaction { transaction -> Void in
                     transaction.setPendingMessageAction(type: .consumeUnseenPersonalMessage, id: entry.id, action: nil)
-                })
+                }) }
                 
                 disposable.set(signal.start())
             }
@@ -213,7 +231,7 @@ func managedReadReactionOrPollVoteActions(postbox: Postbox, network: Network, st
             }
             
             for (entry, disposable) in beginOperations {
-                let signal = withTakenAction(postbox: postbox, type: .readReactionOrPollVote, actionType: ReadReactionAction.self, id: entry.id, { transaction, entry -> Signal<Void, NoError> in
+                let signal = ghostReadDeferredSignal { withTakenAction(postbox: postbox, type: .readReactionOrPollVote, actionType: ReadReactionAction.self, id: entry.id, { transaction, entry -> Signal<Void, NoError> in
                     if let entry = entry {
                         if let _ = entry.action as? ReadReactionAction {
                             return synchronizeReadMessageReactionsOrPollVotes(transaction: transaction, postbox: postbox, network: network, stateManager: stateManager, id: entry.id)
@@ -225,7 +243,7 @@ func managedReadReactionOrPollVoteActions(postbox: Postbox, network: Network, st
                 })
                 |> then(postbox.transaction { transaction -> Void in
                     transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: entry.id, action: nil)
-                })
+                }) }
                 
                 disposable.set(signal.start())
             }

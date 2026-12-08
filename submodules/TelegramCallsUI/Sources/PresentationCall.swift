@@ -14,6 +14,8 @@ import AccountContext
 import DeviceProximity
 import PhoneNumberFormat
 import LiquidGlassShapes
+import SGHiddenChats // MARK: Swiftgram — hidden-peer call suppression (audit deep-06 D4)
+import SGHiddenAccounts // MARK: Swiftgram — hidden/muted account call suppression (audit 09-B2)
 
 public final class PresentationCallImpl: PresentationCall {
     public let context: AccountContext
@@ -754,7 +756,16 @@ public final class PresentationCallImpl: PresentationCall {
             case .ringing:
                 presentationState = PresentationCallState(state: .ringing, videoState: mappedVideoState, remoteVideoState: mappedRemoteVideoState, remoteAudioState: mappedRemoteAudioState, remoteBatteryLevel: mappedRemoteBatteryLevel, supportsConferenceCalls: self.supportsConferenceCalls)
                 if previous == nil || previousControl == nil {
-                    if !self.reportedIncomingCall, let stableId = sessionState.stableId {
+                    // MARK: Swiftgram — hidden chats/accounts (audit
+                    // deep-06 D4): defence in depth at the exact
+                    // CallKit report. The manager already filters
+                    // suppressed ringing states before creating this
+                    // call; if one reaches here anyway, never report
+                    // it — no lock-screen name/phone, no Recents entry.
+                    let sgSuppressCallKitReport = SGHiddenAccounts.shared.shouldSuppressNotification(forAccountId: self.context.account.id.int64)
+                        || (self.peerId != self.context.account.peerId
+                            && HiddenChatStore.isHiddenForFiltering(peerIdValue: self.peerId.toInt64(), accountId: self.context.account.id.int64))
+                    if !sgSuppressCallKitReport, !self.reportedIncomingCall, let stableId = sessionState.stableId {
                         self.reportedIncomingCall = true
                         var phoneNumber: String?
                         if case let .user(peer) = self.peer, let phone = peer.phone {

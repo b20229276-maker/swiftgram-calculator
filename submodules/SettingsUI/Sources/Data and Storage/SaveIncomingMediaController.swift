@@ -1,4 +1,5 @@
 import Foundation
+import SGHiddenChats // MARK: Swiftgram — hidden chats (D7)
 import UIKit
 import Display
 import SwiftSignalKit
@@ -266,10 +267,13 @@ private enum SaveIncomingMediaEntry: ItemListNodeEntry {
     }
 }
 
-private func saveIncomingMediaControllerEntries(presentationData: PresentationData, scope: SaveIncomingMediaScope, state: SaveIncomingMediaControllerState, peer: EnginePeer?, peerPresence: EnginePeer.Presence?, configuration: MediaAutoSaveConfiguration, exceptions: [MediaAutoSaveSettings.ExceptionItem], autosaveExceptionPeers: [EnginePeer.Id: EnginePeer?]) -> [SaveIncomingMediaEntry] {
+private func saveIncomingMediaControllerEntries(presentationData: PresentationData, scope: SaveIncomingMediaScope, state: SaveIncomingMediaControllerState, peer: EnginePeer?, peerPresence: EnginePeer.Presence?, configuration: MediaAutoSaveConfiguration, exceptions: [MediaAutoSaveSettings.ExceptionItem], autosaveExceptionPeers: [EnginePeer.Id: EnginePeer?], accountId: Int64) -> [SaveIncomingMediaEntry] {
+    // D7: hidden peers are not named in auto-save exceptions; stored
+    // exception settings are untouched.
+    let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: accountId)
     var entries: [SaveIncomingMediaEntry] = []
     
-    if case .peer = scope, let peer {
+    if case .peer = scope, let peer, !hiddenPeerIds.contains(peer.id.toInt64()) || HiddenChatPasscodeManager.shared.isSessionUnlocked {
         entries.append(.peer(peer: peer, presence: peerPresence))
     }
     
@@ -297,6 +301,9 @@ private func saveIncomingMediaControllerEntries(presentationData: PresentationDa
     if case let .peerType(peerType) = scope {
         var filteredExceptions: [(EnginePeer, MediaAutoSaveConfiguration)] = []
         for exception in exceptions {
+            if hiddenPeerIds.contains(exception.id.toInt64()) {
+                continue
+            }
             guard let maybeExceptionPeer = autosaveExceptionPeers[exception.id], let exceptionPeer = maybeExceptionPeer else {
                 continue
             }
@@ -605,7 +612,8 @@ public func saveIncomingMediaController(context: AccountContext, scope: SaveInco
                     let _ = updateMediaAutoSaveSettingsInteractively(account: context.account, { settings in
                         var settings = settings
                         
-                        settings.exceptions.removeAll()
+                        let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)
+                        settings.exceptions.removeAll(where: { !hiddenPeerIds.contains($0.id.toInt64()) })
                         
                         return settings
                     }).start()
@@ -655,9 +663,9 @@ public func saveIncomingMediaController(context: AccountContext, scope: SaveInco
     
     let previousState = Atomic<StoredState?>(value: nil)
     
-    let signal = combineLatest(queue: .mainQueue(), context.sharedContext.presentationData, statePromise.get(), preferences, peer, autosaveExceptionPeers)
+    let signal = combineLatest(queue: .mainQueue(), context.sharedContext.presentationData, statePromise.get(), preferences, peer, autosaveExceptionPeers, sgHiddenChatsDidChangeSignal())
     |> deliverOnMainQueue
-    |> map { presentationData, state, mediaAutoSaveSettings, peer, autosaveExceptionPeers -> (ItemListControllerState, (ItemListNodeState, Any)) in
+    |> map { presentationData, state, mediaAutoSaveSettings, peer, autosaveExceptionPeers, _ -> (ItemListControllerState, (ItemListNodeState, Any)) in
         var rightButton: ItemListNavigationButton?
         
         switch scope {
@@ -704,7 +712,7 @@ public func saveIncomingMediaController(context: AccountContext, scope: SaveInco
             }
         }
         
-        let entries = saveIncomingMediaControllerEntries(presentationData: presentationData, scope: scope, state: state, peer: peer.0, peerPresence: peer.1, configuration: configuration, exceptions: exceptions, autosaveExceptionPeers: autosaveExceptionPeers)
+        let entries = saveIncomingMediaControllerEntries(presentationData: presentationData, scope: scope, state: state, peer: peer.0, peerPresence: peer.1, configuration: configuration, exceptions: exceptions, autosaveExceptionPeers: autosaveExceptionPeers, accountId: context.account.id.int64)
         
         var animateChanges = false
         let storedState = StoredState(

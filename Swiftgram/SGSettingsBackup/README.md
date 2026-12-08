@@ -24,8 +24,16 @@ Hidden-chat IDs (`sgHiddenChats.<accountId>`, `HiddenChatStore`),
 hidden-account IDs (`sgHiddenAccountIds`, `SGHiddenAccounts`),
 passcodes / pattern hashes (the hidden-chat passcode Keychain record)
 and lock state are **excluded by default and by design**: they are
-passcode-gated, owned by the hidden-chats worker, and this module never
-reads, writes or deletes any key belonging to them. A backup file handed
+passcode-gated, owned by the hidden-chats worker. This module never
+writes, deletes or exports any of them; since audit 14 C1/C2 it READS
+the hidden sets for one purpose only — filtering identifier-bearing
+sections so they cannot leak: `lastAccountFolders` and
+`outgoingLanguageTranslation` (dictionary keys embed account/peer ids)
+are excluded from export entirely, favourite-message tags and dialog
+categories have hidden peers stripped (all peer references are
+stripped while the hidden-chats passcode session is locked, when the
+hidden set cannot be determined), and a favourite-messages section
+belonging to a hidden account is omitted whole. A backup file handed
 to someone else therefore leaks no hidden-chat membership, and a restore
 can never unhide anything. There is no opt-in to include them in v1; if
 one is ever wanted it must be built behind the hidden-chats passcode by

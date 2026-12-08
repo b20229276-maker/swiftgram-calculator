@@ -1,4 +1,5 @@
 import Foundation
+import SGHiddenChats // MARK: Swiftgram — hidden chats (D2): storage usage filtering
 import Postbox
 import SwiftSignalKit
 import MtProtoKit
@@ -216,12 +217,15 @@ public func collectRawStorageUsageReport(containerPath: String) -> String {
 func _internal_collectStorageUsageStats(account: Account) -> Signal<AllStorageUsageStats, NoError> {
     let additionalStats = account.postbox.mediaBox.cacheStorageBox.totalSize() |> take(1)
     
+    // D2: re-emit on hide/unhide so an open Storage Usage screen drops
+    // (or restores) a chat immediately.
     return combineLatest(
         additionalStats,
-        account.postbox.mediaBox.storageBox.getAllStats()
+        account.postbox.mediaBox.storageBox.getAllStats(),
+        sgHiddenChatsDidChangeSignal()
     )
     |> deliverOnMainQueue
-    |> mapToSignal { additionalStats, allStats -> Signal<AllStorageUsageStats, NoError> in
+    |> mapToSignal { additionalStats, allStats, _ -> Signal<AllStorageUsageStats, NoError> in
         return account.postbox.transaction { transaction -> AllStorageUsageStats in
             let total = StorageUsageStats(allStats.total)
             if additionalStats != 0 {
@@ -231,10 +235,26 @@ func _internal_collectStorageUsageStats(account: Account) -> Signal<AllStorageUs
                 total.categories[.misc]?.size += additionalStats
             }
             
+            // D2: hidden chats are never enumerated here. Their bytes stay
+            // in totalStats (aggregate only, no peer/message identity), so
+            // totals still add up; the per-peer list and the largest-media
+            // message ids below exclude them entirely.
+            let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: account.id.int64)
+            if !hiddenPeerIds.isEmpty {
+                for category in Array(total.categories.keys) {
+                    total.categories[category]?.messages = total.categories[category]?.messages.filter { id, _ in
+                        !hiddenPeerIds.contains(id.peerId.toInt64())
+                    } ?? [:]
+                }
+            }
+
             var peers: [EnginePeer.Id: AllStorageUsageStats.PeerStats] = [:]
-            
+
             for (peerId, peerStats) in allStats.peers {
                 if peerId.id._internalGetInt64Value() == 0 {
+                    continue
+                }
+                if hiddenPeerIds.contains(peerId.toInt64()) {
                     continue
                 }
                 
@@ -269,6 +289,10 @@ func _internal_collectStorageUsageStats(account: Account) -> Signal<AllStorageUs
 }
 
 func _internal_renderStorageUsageStatsMessages(account: Account, stats: StorageUsageStats, categories: [StorageUsageStats.CategoryKey], existingMessages: [EngineMessage.Id: Message]) -> Signal<[EngineMessage.Id: Message], NoError> {
+    // D2 defence-in-depth: even if a stats value built elsewhere still
+    // carries hidden message ids, never render those messages (largest
+    // media lists name the peer via the message).
+    let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: account.id.int64)
     return account.postbox.transaction { transaction -> [EngineMessage.Id: Message] in
         var result: [EngineMessage.Id: Message] = [:]
         var peerInChatList: [EnginePeer.Id: Bool] = [:]
@@ -279,6 +303,9 @@ func _internal_renderStorageUsageStatsMessages(account: Account, stats: StorageU
             }
             
             for (id, _) in value.messages.sorted(by: { $0.value >= $1.value }).prefix(1000) {
+                if hiddenPeerIds.contains(id.peerId.toInt64()) {
+                    continue
+                }
                 if result[id] == nil {
                     if let value = messageIsHidden[id] {
                         if value {

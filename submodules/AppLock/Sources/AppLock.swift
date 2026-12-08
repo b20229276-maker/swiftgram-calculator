@@ -52,14 +52,17 @@ private func getCoveringViewSnaphot(window: Window1) -> UIImage? {
 
         window.badgeView.alpha = 0.0
         window.forEachViewController({ controller in
-            if let controller = controller as? PasscodeEntryController {
+            // MARK: Swiftgram — hide the pattern lock screen too, not
+            // just the PIN screen, so a drawn pattern path can never
+            // leak into the covering-view snapshot / app switcher.
+            if controller is PasscodeEntryController || controller is PatternLockAppLockViewController {
                 controller.displayNode.alpha = 0.0
             }
             return true
         })
         window.hostView.containerView.drawHierarchy(in: CGRect(origin: CGPoint(), size: unscaledSize), afterScreenUpdates: false)
         window.forEachViewController({ controller in
-            if let controller = controller as? PasscodeEntryController {
+            if controller is PasscodeEntryController || controller is PatternLockAppLockViewController {
                 controller.displayNode.alpha = 1.0
             }
             return true
@@ -137,6 +140,11 @@ public final class AppLockContextImpl: AppLockContext {
     private var sgLastChallengeData: PostboxAccessChallengeData?
     private var sgLastPresentationData: PresentationData?
     private var sgLastBiometrics: PasscodeEntryControllerBiometricsMode?
+    /// MARK: Swiftgram — calculator-gate ordering. While the gate is
+    /// locked the PIN/pattern screen is never presented (calculator
+    /// first, always); this observer re-runs the lock evaluation when
+    /// the secret code is entered so the lock screen appears then.
+    private var sgCalculatorGateUnlockObserver: NSObjectProtocol?
     
     private var timestampRenewTimer: SwiftSignalKit.Timer?
     
@@ -261,15 +269,34 @@ public final class AppLockContextImpl: AppLockContext {
                 
                 if isLocked(passcodeSettings: passcodeSettings, state: state) {
                     isCurrentlyLocked = true
-                    
+
                     let biometrics: PasscodeEntryControllerBiometricsMode
                     if passcodeSettings.enableBiometrics {
                         biometrics = .enabled(passcodeSettings.biometricsDomainState)
                     } else {
                         biometrics = .none
                     }
-                    
-                    if let passcodeController = strongSelf.passcodeController {
+
+                    if CalculatorGate.isGateLocked {
+                        // MARK: Swiftgram — calculator first, always.
+                        // While the calculator gate is locked, neither
+                        // the PIN nor the pattern screen (nor a
+                        // biometrics prompt) may appear over it:
+                        // dismiss anything presented before a re-gate
+                        // and defer presentation until the secret code
+                        // is entered, when didUnlockNotification
+                        // re-runs this sink. isCurrentlyLocked stays
+                        // true above, so nothing downstream treats the
+                        // app as unlocked while gated.
+                        if let passcodeController = strongSelf.passcodeController {
+                            strongSelf.passcodeController = nil
+                            passcodeController.dismiss()
+                        }
+                        if let patternLockController = strongSelf.sgPatternLockController {
+                            strongSelf.sgPatternLockController = nil
+                            patternLockController.dismiss()
+                        }
+                    } else if let passcodeController = strongSelf.passcodeController {
                         if becameActiveRecently, !strongSelf.suppressAutomaticBiometrics, case .enabled = biometrics, isApplicationActive {
                             passcodeController.requestBiometrics()
                         }
@@ -316,12 +343,12 @@ public final class AppLockContextImpl: AppLockContext {
                 // AppLock's own clear path would then expose Telegram
                 // without the code (background-then-foreground while gated,
                 // or a pre-activation lock evaluation at cold launch).
-                // The passcode controller presents *over* the covering view,
-                // so the lock still works with the gate underneath. With
-                // this guard AppLock's stored coveringView stays nil while
-                // the gate owns the slot, so its clear path (guarded by its
-                // own stored view) can no longer remove the gate either.
-                if strongSelf.coveringView == nil, let window = strongSelf.window, !(window.coveringView is CalculatorGateView) {
+                // The isGateLocked check also covers the window where the
+                // gate is re-locked but its view has not been re-installed
+                // yet. The PIN/pattern controllers themselves are deferred
+                // behind the gate in the locked branch above — calculator
+                // first, then lock screen.
+                if strongSelf.coveringView == nil, let window = strongSelf.window, !CalculatorGate.isGateLocked, !(window.coveringView is CalculatorGateView) {
                     let coveringView = LockedWindowCoveringView(theme: presentationData.theme)
                     coveringView.updateSnapshot(getCoveringViewSnaphot(window: window))
                     strongSelf.coveringView = coveringView
@@ -336,15 +363,34 @@ public final class AppLockContextImpl: AppLockContext {
                     }
                 }
             } else {
-                if let _ = strongSelf.coveringView {
+                if let coveringView = strongSelf.coveringView {
                     strongSelf.coveringView = nil
-                    strongSelf.window?.coveringView = nil
+                    // MARK: Swiftgram — identity check: only clear the
+                    // slot if AppLock's own snapshot still owns it.
+                    // Clearing unconditionally could remove the
+                    // calculator gate (or the data-import splash) and
+                    // expose Telegram without the secret code.
+                    if strongSelf.window?.coveringView === coveringView {
+                        strongSelf.window?.coveringView = nil
+                    }
                 }
             }
         })
         
+        // MARK: Swiftgram — calculator-gate ordering: when the secret
+        // code unlocks the gate, re-run the lock evaluation (bumping
+        // currentState re-emits into the combineLatest sink above) so a
+        // PIN/pattern lock that was deferred behind the calculator is
+        // presented immediately after it, never before it.
+        self.sgCalculatorGateUnlockObserver = NotificationCenter.default.addObserver(forName: CalculatorGate.didUnlockNotification, object: nil, queue: .main, using: { [weak self] _ in
+            guard let strongSelf = self else {
+                return
+            }
+            strongSelf.currentState.set(.single(strongSelf.currentStateValue))
+        })
+
         self.currentState.set(.single(self.currentStateValue))
-        
+
         self.autolockTimeoutDisposable = (self.autolockTimeout.get()
         |> deliverOnMainQueue).startStrict(next: { [weak self] autolockTimeout in
             self?.updateLockState { state in
@@ -358,6 +404,9 @@ public final class AppLockContextImpl: AppLockContext {
     deinit {
         self.disposable?.dispose()
         self.autolockTimeoutDisposable?.dispose()
+        if let sgCalculatorGateUnlockObserver = self.sgCalculatorGateUnlockObserver {
+            NotificationCenter.default.removeObserver(sgCalculatorGateUnlockObserver)
+        }
     }
 
     public func beginBiometricAuthentication() -> Disposable {
@@ -515,6 +564,12 @@ extension AppLockContextImpl {
     /// ("Use PIN instead") with the same challenge data, biometrics
     /// and lock-icon frame.
     private func sgPresentPasscodeController(challengeData: PostboxAccessChallengeData, presentationData: PresentationData, biometrics: PasscodeEntryControllerBiometricsMode, animated: Bool, becameActiveRecently: Bool, isApplicationActive: Bool) {
+        // MARK: Swiftgram — calculator first, always: never present the
+        // PIN screen (or its biometrics prompt) over the calculator
+        // gate. The sink re-runs on gate unlock and presents it then.
+        guard !CalculatorGate.isGateLocked else {
+            return
+        }
         let passcodeController = PasscodeEntryController(applicationBindings: self.applicationBindings, accountManager: self.accountManager, appLockContext: self, presentationData: presentationData, presentationDataSignal: self.presentationDataSignal, statusBarHost: self.window?.statusBarHost, challengeData: challengeData, biometrics: biometrics, arguments: PasscodeEntryControllerPresentationArguments(animated: animated, lockIconInitialFrame: { [weak self] in
             if let lockViewFrame = self?.sgLockIconInitialFrame() {
                 return lockViewFrame
@@ -547,6 +602,11 @@ extension AppLockContextImpl {
     /// presentation data / biometrics are stored so "Use PIN instead"
     /// can present the stock PIN controller afterwards.
     private func sgPresentPatternLockController(challengeData: PostboxAccessChallengeData, presentationData: PresentationData, biometrics: PasscodeEntryControllerBiometricsMode) {
+        // MARK: Swiftgram — calculator first, always (see
+        // sgPresentPasscodeController).
+        guard !CalculatorGate.isGateLocked else {
+            return
+        }
         self.sgLastChallengeData = challengeData
         self.sgLastPresentationData = presentationData
         self.sgLastBiometrics = biometrics
@@ -569,12 +629,30 @@ extension AppLockContextImpl {
 
 extension AppLockContextImpl: PatternLockViewControllerDelegate {
     public func patternLockViewControllerDidUnlock(_ controller: PatternLockViewController) {
+        // Calculator build (Worker G M8): ignore callbacks from a stale
+        // pattern controller -- only the current host's child may unlock.
+        // (When AppLock unlocks by another path the sink nils the host,
+        // so this also ignores an unlock arriving after unlock.)
+        guard self.sgPatternLockController?.patternController === controller else {
+            return
+        }
         // Same path as a PIN success with no session consumer
         // (PasscodeEntryController.verifyCode): AppLockContext.unlock().
         // No PasscodeSession is minted in that path, and none is minted
         // here either — session-gated actions still need PIN/biometrics
         // afterwards. The sink's unlocked branch also dismisses the
         // host; dismissing here as well is harmless.
+        // MARK: Swiftgram — a pattern verify that was in flight when
+        // the app re-gated (backgrounded) must not unlock AppLock
+        // behind the calculator; the lock is presented again after
+        // the secret code and must be satisfied then.
+        guard !CalculatorGate.isGateLocked else {
+            if let host = self.sgPatternLockController {
+                self.sgPatternLockController = nil
+                host.dismiss()
+            }
+            return
+        }
         self.unlock()
         if let host = self.sgPatternLockController {
             self.sgPatternLockController = nil
@@ -592,7 +670,9 @@ extension AppLockContextImpl: PatternLockViewControllerDelegate {
     }
 
     public func patternLockViewControllerDidRequestPinUnlock(_ controller: PatternLockViewController) {
-        guard let host = self.sgPatternLockController else {
+        // Calculator build (Worker G M8): stale-controller guard, as in
+        // patternLockViewControllerDidUnlock.
+        guard let host = self.sgPatternLockController, host.patternController === controller else {
             return
         }
         self.sgPatternLockController = nil
@@ -604,7 +684,7 @@ extension AppLockContextImpl: PatternLockViewControllerDelegate {
                 return
             }
             if let challengeData = self.sgLastChallengeData, let presentationData = self.sgLastPresentationData, let biometrics = self.sgLastBiometrics {
-                self.sgPresentPasscodeController(challengeData: challengeData, presentationData: presentationData, biometrics: biometrics, animated: true, becameActiveRecently: false, isApplicationActive: true)
+                self.sgPresentPasscodeController(challengeData: challengeData, presentationData: presentationData, biometrics: biometrics, animated: true, becameActiveRecently: true, isApplicationActive: true) // Calculator build (Worker G L2): user just asked for PIN unlock -- auto-prompt biometrics
             }
         }
     }
@@ -617,7 +697,8 @@ extension AppLockContextImpl: PatternLockViewControllerDelegate {
 /// frame updates in containerLayoutUpdated, appearance forwarded once
 /// via UIKit containment.
 private final class PatternLockAppLockViewController: ViewController {
-    private let patternController: PatternLockViewController
+    let patternController: PatternLockViewController
+    private var sgPendingAppearance: Bool?
 
     init(patternController: PatternLockViewController) {
         self.patternController = patternController
@@ -628,8 +709,50 @@ private final class PatternLockAppLockViewController: ViewController {
         fatalError("init(coder:) has not been implemented")
     }
 
+    // Calculator build (Worker G L1): Telegram/Display calls screen
+    // appearance methods itself, so automatic forwarding stays off and
+    // appearance is forwarded manually below (same pattern as
+    // SGSwiftUIController). Without this the pattern child's
+    // viewWillAppear/viewWillDisappear never fired in AppLock, so its
+    // cooldown timer/text refresh relied on notifications alone.
     override public var shouldAutomaticallyForwardAppearanceMethods: Bool {
         return false
+    }
+
+    private func sgBeginAppearance(_ appearing: Bool, animated: Bool) {
+        guard self.sgPendingAppearance != appearing else { return }
+        self.patternController.beginAppearanceTransition(appearing, animated: animated)
+        self.sgPendingAppearance = appearing
+    }
+
+    private func sgEndAppearance(_ appearing: Bool, animated: Bool) {
+        if let pending = self.sgPendingAppearance {
+            if pending != appearing {
+                self.patternController.beginAppearanceTransition(appearing, animated: animated)
+            }
+            self.patternController.endAppearanceTransition()
+            self.sgPendingAppearance = nil
+        }
+    }
+
+    override public func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        self.sgBeginAppearance(true, animated: animated)
+    }
+
+    override public func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        self.sgBeginAppearance(false, animated: animated)
+    }
+
+    override public func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        self.sgEndAppearance(true, animated: animated)
+    }
+
+    override public func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        self.sgEndAppearance(false, animated: animated)
     }
 
     override public func loadDisplayNode() {

@@ -1,4 +1,5 @@
 import Foundation
+import SGHiddenChats // MARK: Swiftgram — hidden chats (D12)
 import UIKit
 import AsyncDisplayKit
 import Display
@@ -117,6 +118,7 @@ extension RecommendedBots: RecommendedPeers {
 
 final class PeerInfoRecommendedPeersPaneNode: ASDisplayNode, PeerInfoPaneNode {
     private let context: AccountContext
+    private let peerId: EnginePeer.Id
     private let chatControllerInteraction: ChatControllerInteraction
     private let openPeerContextAction: (Bool, EnginePeer, ASDisplayNode, ContextGesture?) -> Void
     
@@ -155,6 +157,7 @@ final class PeerInfoRecommendedPeersPaneNode: ASDisplayNode, PeerInfoPaneNode {
     
     init(context: AccountContext, peerId: EnginePeer.Id, chatControllerInteraction: ChatControllerInteraction, openPeerContextAction: @escaping (Bool, EnginePeer, ASDisplayNode, ContextGesture?) -> Void) {
         self.context = context
+        self.peerId = peerId
         self.chatControllerInteraction = chatControllerInteraction
         self.openPeerContextAction = openPeerContextAction
         
@@ -188,9 +191,10 @@ final class PeerInfoRecommendedPeersPaneNode: ASDisplayNode, PeerInfoPaneNode {
             context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId))
             |> map { peer -> Bool in
                 return peer?.isPremium ?? false
-            }
+            },
+            sgHiddenChatsDidChangeSignal()
         )
-        |> deliverOnMainQueue).startStrict(next: { [weak self] presentationData, recommendedPeers, isPremium in
+        |> deliverOnMainQueue).startStrict(next: { [weak self] presentationData, recommendedPeers, isPremium, _ in
             guard let self else {
                 return
             }
@@ -262,9 +266,11 @@ final class PeerInfoRecommendedPeersPaneNode: ASDisplayNode, PeerInfoPaneNode {
     
     private func updateState(recommendedChannels: RecommendedChannels?, isPremium: Bool, presentationData: PresentationData) {
         var entries: [RecommendedPeersListEntry] = []
-                                
-        if let channels = recommendedChannels?.channels {
-            for channel in channels {
+        let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: self.context.account.id.int64)
+        let profileHiddenLocked = hiddenPeerIds.contains(self.peerId.toInt64()) && !HiddenChatPasscodeManager.shared.isSessionUnlocked
+
+        if !profileHiddenLocked, let channels = recommendedChannels?.channels {
+            for channel in channels where !hiddenPeerIds.contains(channel.peer.id.toInt64()) {
                 entries.append(.peer(theme: presentationData.theme, index: entries.count, peer: channel.peer, subscribers: channel.subscribers))
             }
         }
@@ -279,18 +285,28 @@ final class PeerInfoRecommendedPeersPaneNode: ASDisplayNode, PeerInfoPaneNode {
         self.enqueuedTransactions.append(transaction)
         self.dequeueTransaction()
         
-        if let recommendedChannels {
-            self.statusPromise.set(.single(
-                PeerInfoStatusData(text: presentationData.strings.SharedMedia_SimilarChannelCount(recommendedChannels.count), isActivity: true, key: .similarChannels)
-            ))
+        if let recommendedChannels, !profileHiddenLocked {
+            let hiddenLoadedCount = recommendedChannels.channels.filter { hiddenPeerIds.contains($0.peer.id.toInt64()) }.count
+            let visibleCount = max(Int32(entries.count), recommendedChannels.count - Int32(hiddenLoadedCount))
+            if visibleCount == 0 {
+                self.statusPromise.set(.single(nil))
+            } else {
+                self.statusPromise.set(.single(
+                    PeerInfoStatusData(text: presentationData.strings.SharedMedia_SimilarChannelCount(visibleCount), isActivity: true, key: .similarChannels)
+                ))
+            }
+        } else {
+            self.statusPromise.set(.single(nil))
         }
     }
     
     private func updateState(recommendedBots: RecommendedBots?, isPremium: Bool, presentationData: PresentationData) {
         var entries: [RecommendedPeersListEntry] = []
-                                
-        if let bots = recommendedBots?.bots {
-            for bot in bots {
+        let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: self.context.account.id.int64)
+        let profileHiddenLocked = hiddenPeerIds.contains(self.peerId.toInt64()) && !HiddenChatPasscodeManager.shared.isSessionUnlocked
+
+        if !profileHiddenLocked, let bots = recommendedBots?.bots {
+            for bot in bots where !hiddenPeerIds.contains(bot.id.toInt64()) {
                 var subscriberCount: Int32 = 0
                 if case let .user(user) = bot {
                     subscriberCount = user.subscriberCount ?? 0
@@ -309,10 +325,18 @@ final class PeerInfoRecommendedPeersPaneNode: ASDisplayNode, PeerInfoPaneNode {
         self.enqueuedTransactions.append(transaction)
         self.dequeueTransaction()
         
-        if let recommendedBots {
-            self.statusPromise.set(.single(
-                PeerInfoStatusData(text: presentationData.strings.SharedMedia_SimilarBotCount(recommendedBots.count), isActivity: true, key: .similarBots)
-            ))
+        if let recommendedBots, !profileHiddenLocked {
+            let hiddenLoadedCount = recommendedBots.bots.filter { hiddenPeerIds.contains($0.id.toInt64()) }.count
+            let visibleCount = max(Int32(entries.count), recommendedBots.count - Int32(hiddenLoadedCount))
+            if visibleCount == 0 {
+                self.statusPromise.set(.single(nil))
+            } else {
+                self.statusPromise.set(.single(
+                    PeerInfoStatusData(text: presentationData.strings.SharedMedia_SimilarBotCount(visibleCount), isActivity: true, key: .similarBots)
+                ))
+            }
+        } else {
+            self.statusPromise.set(.single(nil))
         }
     }
     

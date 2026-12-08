@@ -5,7 +5,8 @@ sgdeps = [
     "//Swiftgram/SGDebugUI:SGDebugUI",
     "//Swiftgram/SGLogging:SGLogging",
     "//Swiftgram/SGLoggingComposer:SGLoggingComposer",
-    "//Swiftgram/SGSimpleSettings:SGSimpleSettings"
+    "//Swiftgram/SGSimpleSettings:SGSimpleSettings",
+    "//Swiftgram/SGHiddenAccounts:SGHiddenAccounts",
 ]
 #
 

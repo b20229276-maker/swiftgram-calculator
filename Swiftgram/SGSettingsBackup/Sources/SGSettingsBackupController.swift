@@ -49,7 +49,10 @@ public final class SGSettingsBackupController: UITableViewController {
         // settings stack): offer a Done button to dismiss. When pushed
         // onto an existing stack instead, the back button serves this role
         // and no Done button is added.
-        if self.navigationController?.viewControllers.first == self, self.navigationController?.presentingViewController != nil {
+        // Audit 14 L6: this screen is only ever presented modally as
+        // the navigation root; do not depend on presentingViewController
+        // already being set when the view loads.
+        if self.navigationController?.viewControllers.first == self {
             self.navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .done, target: self, action: #selector(self.donePressed))
         }
     }
@@ -168,17 +171,47 @@ public final class SGSettingsBackupController: UITableViewController {
                 return
             }
             self.store.onImportCompleted = nil
+            self.store.confirmImport = nil
             self.tableView.reloadData()
             switch result {
             case let .success(applyResult):
-                let skipped = applyResult.settingsSkippedUnknownKey + applyResult.settingsSkippedWrongType + applyResult.settingsSkippedReadOnly
-                self.presentRestoredConfirmation(applied: applyResult.settingsApplied, skipped: skipped, warnings: applyResult.warnings, skippedSections: applyResult.skippedSections)
+                self.presentRestoredConfirmation(result: applyResult)
             case let .failure(error):
                 if case .cancelled = error {
                     return
                 }
                 SGSettingsBackupStrings.presentError(error, from: self)
             }
+        }
+        // Audit 14 M5: confirm before applying — a restore replaces
+        // categories and overwrites settings with no undo.
+        store.confirmImport = { [weak self] document, completion in
+            guard let self else {
+                completion(false)
+                return
+            }
+            var sections: [String] = ["\(document.settings.count) settings"]
+            if document.ghost != nil {
+                sections.append("ghost mode")
+            }
+            if let favoriteMessages = document.favoriteMessages {
+                sections.append("\(favoriteMessages.categories.count) favourite-message categories")
+            }
+            if let dialogCategories = document.dialogCategories {
+                sections.append("\(dialogCategories.count) dialog categories")
+            }
+            let alert = UIAlertController(
+                title: SGSettingsBackupStrings.restoreConfirmTitle,
+                message: SGSettingsBackupStrings.restoreConfirmText(date: SGSettingsBackupStrings.formattedDate(document.exportedAt), sections: sections.joined(separator: ", ")),
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: SGSettingsBackupStrings.cancel, style: .cancel) { _ in
+                completion(false)
+            })
+            alert.addAction(UIAlertAction(title: SGSettingsBackupStrings.restoreRow, style: .default) { _ in
+                completion(true)
+            })
+            self.present(alert, animated: true)
         }
         store.presentImport(from: self)
     }
@@ -203,9 +236,25 @@ public final class SGSettingsBackupController: UITableViewController {
 
     // MARK: - Confirmations
 
-    private func presentRestoredConfirmation(applied: Int, skipped: Int, warnings: [String], skippedSections: [String]) {
-        var message = SGSettingsBackupStrings.restoredText(applied: applied, skipped: skipped)
-        let extras = warnings + skippedSections
+    private func presentRestoredConfirmation(result: SGSettingsBackupApplyResult) {
+        let skipped = result.settingsSkippedUnknownKey + result.settingsSkippedWrongType + result.settingsSkippedReadOnly
+        var message = SGSettingsBackupStrings.restoredText(applied: result.settingsApplied, skipped: skipped)
+        // Audit 14 M5: report every section, not only settings — a
+        // ghost/categories-only restore used to read "0 restored".
+        var sectionLines: [String] = []
+        if result.ghostApplied {
+            sectionLines.append("Ghost mode restored.")
+        }
+        if result.favoriteMessageCategoriesApplied > 0 {
+            sectionLines.append("\(result.favoriteMessageCategoriesApplied) favourite-message categories (\(result.favoriteMessageTagsApplied) tags) restored.")
+        }
+        if result.dialogCategoriesApplied > 0 {
+            sectionLines.append("\(result.dialogCategoriesApplied) dialog categories restored.")
+        }
+        if !sectionLines.isEmpty {
+            message += "\n" + sectionLines.joined(separator: "\n")
+        }
+        let extras = result.warnings + result.skippedSections
         if !extras.isEmpty {
             message += "\n\n" + extras.joined(separator: "\n")
         }

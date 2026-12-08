@@ -1,4 +1,5 @@
 import Foundation
+import SGHiddenChats // MARK: Swiftgram — hidden chats (D6/D16): folder editor + links
 import UIKit
 import Display
 import SwiftSignalKit
@@ -595,6 +596,12 @@ private struct ChatListFilterPresetControllerState: Equatable {
 }
 
 private func chatListFilterPresetControllerEntries(context: AccountContext, presentationData: PresentationData, isNewFilter: Bool, currentPreset: ChatListFilter?, state: ChatListFilterPresetControllerState, includePeers: [EngineRenderedPeer], excludePeers: [EngineRenderedPeer], isPremium: Bool, limit: Int32, inviteLinks: [ExportedChatFolderLink]?, hadLinks: Bool) -> [ChatListFilterPresetEntry] {
+    // D6: hidden chats in Included/Excluded are not named and do not
+    // affect counts; stored folder membership (state) is untouched, so
+    // unhiding restores them.
+    let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)
+    let includePeers = includePeers.filter { !hiddenPeerIds.contains($0.peerId.toInt64()) }
+    let excludePeers = excludePeers.filter { !hiddenPeerIds.contains($0.peerId.toInt64()) }
     var entries: [ChatListFilterPresetEntry] = []
     
     if isNewFilter {
@@ -790,10 +797,13 @@ private func internalChatListFilterAddChatsController(context: AccountContext, f
     
     var pushImpl: ((ViewController) -> Void)?
     
+    // D6: the picker must not name hidden chats already in the folder;
+    // they are re-added to the result below so membership is preserved.
+    let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)
     let controller = context.sharedContext.makeContactMultiselectionController(ContactMultiselectionControllerParams(context: context, mode: .chatSelection(ContactMultiselectionControllerMode.ChatSelection(
         title: presentationData.strings.ChatListFolder_IncludeChatsTitle,
         searchPlaceholder: presentationData.strings.ChatListFilter_AddChatsSearchPlaceholder,
-        selectedChats: Set(filterData.includePeers.peers),
+        selectedChats: Set(filterData.includePeers.peers.filter { !hiddenPeerIds.contains($0.toInt64()) }),
         additionalCategories: ContactMultiselectionControllerAdditionalCategories(categories: additionalCategories, selectedCategories: selectedCategories),
         chatListFilters: allFilters
     )), filters: [], alwaysEnabled: true, limit: isPremium ? premiumLimit : limit, reachedLimit: { count in
@@ -842,8 +852,11 @@ private func internalChatListFilterAddChatsController(context: AccountContext, f
                 break
             }
         }
+        for peerId in filterData.includePeers.peers where hiddenPeerIds.contains(peerId.toInt64()) && !includePeers.contains(peerId) {
+            includePeers.append(peerId)
+        }
         includePeers.sort()
-        
+
         if filter.id > 1, case let .filter(_, _, _, data) = filter, data.hasSharedLinks {
             let newPeers = includePeers.filter({ !(filter.data?.includePeers.peers.contains($0) ?? false) })
             var removedPeers: [EnginePeer.Id] = []
@@ -943,10 +956,11 @@ private func internalChatListFilterExcludeChatsController(context: AccountContex
         selectedCategories.insert(AdditionalExcludeCategoryId.archived.rawValue)
     }
     
+    let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)
     let controller = context.sharedContext.makeContactMultiselectionController(ContactMultiselectionControllerParams(context: context, mode: .chatSelection(ContactMultiselectionControllerMode.ChatSelection(
         title: presentationData.strings.ChatListFolder_ExcludeChatsTitle,
         searchPlaceholder: presentationData.strings.ChatListFilter_AddChatsSearchPlaceholder,
-        selectedChats: Set(filterData.excludePeers),
+        selectedChats: Set(filterData.excludePeers.filter { !hiddenPeerIds.contains($0.toInt64()) }),
         additionalCategories: ContactMultiselectionControllerAdditionalCategories(categories: additionalCategories, selectedCategories: selectedCategories),
         chatListFilters: allFilters
     )), filters: [], alwaysEnabled: true, limit: 100))
@@ -968,8 +982,11 @@ private func internalChatListFilterExcludeChatsController(context: AccountContex
                 break
             }
         }
+        for peerId in filterData.excludePeers where hiddenPeerIds.contains(peerId.toInt64()) && !excludePeers.contains(peerId) {
+            excludePeers.append(peerId)
+        }
         excludePeers.sort()
-        
+
         if applyAutomatically {
             let _ = (context.engine.peers.updateChatListFiltersInteractively { filters in
                 var filters = filters
@@ -1546,11 +1563,19 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
                     }
                 }
                 let _ = currentPeers.swap(allPeers)
-                return (state, included, excluded)
+                let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)
+                return (state, included.filter { !hiddenPeerIds.contains($0.peerId.toInt64()) }, excluded.filter { !hiddenPeerIds.contains($0.peerId.toInt64()) })
             }
         } else {
-            return .single((state, included, excluded))
+            let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)
+            return .single((state, included.filter { !hiddenPeerIds.contains($0.peerId.toInt64()) }, excluded.filter { !hiddenPeerIds.contains($0.peerId.toInt64()) }))
         }
+    }
+    // D6: re-emit on hide/unhide so the editor updates live.
+    let stateWithPeersRefreshing = combineLatest(stateWithPeers, sgHiddenChatsDidChangeSignal())
+    |> map { value, _ -> (ChatListFilterPresetControllerState, [EngineRenderedPeer], [EngineRenderedPeer]) in
+        let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)
+        return (value.0, value.1.filter { !hiddenPeerIds.contains($0.peerId.toInt64()) }, value.2.filter { !hiddenPeerIds.contains($0.peerId.toInt64()) })
     }
     
     let arguments = ChatListFilterPresetControllerArguments(
@@ -1602,7 +1627,7 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
                     TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: false),
                     TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: true)
                 ),
-                stateWithPeers |> take(1),
+                stateWithPeersRefreshing |> take(1),
                 updatedCurrentPreset |> take(1)
             ).start(next: { result, state, currentPreset in
                 let (accountPeer, limits, premiumLimits) = result
@@ -1769,7 +1794,10 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
                 let presentationData = context.sharedContext.currentPresentationData.with { $0 }
                 
                 let state = stateValue.with({ $0 })
-                if state.additionallyIncludePeers.isEmpty {
+                // D16: a folder link must never export hidden chats.
+                let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: context.account.id.int64)
+                let visibleIncludePeers = state.additionallyIncludePeers.filter { !hiddenPeerIds.contains($0.toInt64()) }
+                if visibleIncludePeers.isEmpty {
                     let text = presentationData.strings.ChatListFilter_ErrorShareInvalidFolder
                     presentControllerImpl?(textAlertController(context: context, title: nil, text: text, actions: [TextAlertAction(type: .defaultAction, title: presentationData.strings.Common_OK, action: {})]), nil)
                     
@@ -1804,7 +1832,7 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
                             var statusController = statusController
                             
                             var previousLink: ExportedChatFolderLink?
-                            openCreateChatListFolderLink(context: context, folderId: currentPreset.id, checkIfExists: false, title: currentPreset.title, peerIds: state.additionallyIncludePeers, pushController: { c in
+                            openCreateChatListFolderLink(context: context, folderId: currentPreset.id, checkIfExists: false, title: currentPreset.title, peerIds: state.additionallyIncludePeers.filter { !HiddenChatStore.isHiddenForFiltering(peerIdValue: $0.toInt64(), accountId: context.account.id.int64) }, pushController: { c in
                                 pushControllerImpl?(c)
                             }, presentController: { c in
                                 presentControllerImpl?(c, nil)
@@ -1845,7 +1873,7 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
                 if let currentPreset, let _ = currentPreset.data {
                     applyImpl?(false, {
                         let state = stateValue.with({ $0 })
-                        pushControllerImpl?(folderInviteLinkListController(context: context, filterId: currentPreset.id, title: currentPreset.title, allPeerIds: state.additionallyIncludePeers, currentInvitation: link, linkUpdated: { updatedLink in
+                        pushControllerImpl?(folderInviteLinkListController(context: context, filterId: currentPreset.id, title: currentPreset.title, allPeerIds: state.additionallyIncludePeers.filter { !HiddenChatStore.isHiddenForFiltering(peerIdValue: $0.toInt64(), accountId: context.account.id.int64) }, currentInvitation: link, linkUpdated: { updatedLink in
                             if updatedLink != link {
                                 let _ = (sharedLinks.get() |> take(1) |> deliverOnMainQueue).start(next: { links in
                                     var links = links ?? []
@@ -2071,7 +2099,7 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
     
     let signal = combineLatest(queue: .mainQueue(),
         context.sharedContext.presentationData,
-        stateWithPeers,
+        stateWithPeersRefreshing,
         context.account.postbox.peerView(id: context.account.peerId),
         context.engine.data.get(
             TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: true)

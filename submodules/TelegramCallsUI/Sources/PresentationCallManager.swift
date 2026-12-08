@@ -12,6 +12,43 @@ import TelegramUIPreferences
 import AccountContext
 import CallKit
 import PhoneNumberFormat
+import SGHiddenChats // MARK: Swiftgram — hidden-peer call suppression (audit deep-06 D4)
+import SGHiddenAccounts // MARK: Swiftgram — hidden/muted account call suppression (audit 09-B2)
+
+// MARK: Swiftgram — hidden chats/accounts (audit deep-06 D4): an
+// incoming call must never ring, present, or reach CallKit (lock
+// screen name/phone + Phone Recents) when the caller peer is hidden
+// in that account, the conference source chat is hidden, or the
+// account itself is hidden/muted (Worker C already filters the
+// account feed upstream; this is defence in depth at presentation
+// time). Suppression is unconditional — even with the hidden session
+// unlocked — because CallKit presentation outlives the in-app
+// session on the lock screen. The call is not declined: it times
+// out as missed inside the hidden chat only.
+private func sgShouldSuppressIncomingCall(context: AccountContext, state: CallSessionRingingState) -> Bool {
+    if SGHiddenAccounts.shared.shouldSuppressNotification(forAccountId: context.account.id.int64) {
+        return true
+    }
+    let accountId = context.account.id.int64
+    if state.peerId != context.account.peerId,
+       HiddenChatStore.isHiddenForFiltering(peerIdValue: state.peerId.toInt64(), accountId: accountId) {
+        return true
+    }
+    if let conferenceSource = state.conferenceSource,
+       conferenceSource.peerId != context.account.peerId,
+       HiddenChatStore.isHiddenForFiltering(peerIdValue: conferenceSource.peerId.toInt64(), accountId: accountId) {
+        return true
+    }
+    return false
+}
+
+private func sgShouldSuppressIncomingCall(context: AccountContext, peerId: EnginePeer.Id) -> Bool {
+    if SGHiddenAccounts.shared.shouldSuppressNotification(forAccountId: context.account.id.int64) {
+        return true
+    }
+    return peerId != context.account.peerId
+        && HiddenChatStore.isHiddenForFiltering(peerIdValue: peerId.toInt64(), accountId: context.account.id.int64)
+}
 
 private func callKitIntegrationIfEnabled(_ integration: CallKitIntegration?, settings: VoiceCallSettings?) -> CallKitIntegration?  {
     let enabled = settings?.enableSystemIntegration ?? true
@@ -177,8 +214,22 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
         }
         |> runOn(Queue.mainQueue())
         
-        let ringingStatesByAccount: Signal<[(AccountContext, CallSessionRingingState, NetworkType)], NoError> = activeAccounts
-        |> mapToSignal { accounts -> Signal<[(AccountContext, CallSessionRingingState, NetworkType)], NoError> in
+        // MARK: Swiftgram — hidden chats/accounts (audit deep-06 D4):
+        // re-emit when hidden state changes so hiding a peer/account
+        // mid-ring silences it immediately, and drop suppressed
+        // ringing states before any PresentationCall (hence any
+        // CallKit report or in-app call UI) is created.
+        let sgHiddenAccountsChanged: Signal<Void, NoError> = Signal<Void, NoError>.single(())
+        |> then(Signal<Void, NoError> { subscriber in
+            let observer = NotificationCenter.default.addObserver(forName: SGHiddenAccounts.didChangeNotification, object: nil, queue: nil) { _ in
+                subscriber.putNext(())
+            }
+            return ActionDisposable {
+                NotificationCenter.default.removeObserver(observer)
+            }
+        })
+        let ringingStatesByAccount: Signal<[(AccountContext, CallSessionRingingState, NetworkType)], NoError> = combineLatest(activeAccounts, sgHiddenChatsDidChangeSignal(), sgHiddenAccountsChanged)
+        |> mapToSignal { accounts, _, _ -> Signal<[(AccountContext, CallSessionRingingState, NetworkType)], NoError> in
             return combineLatest(accounts.map { context -> Signal<(AccountContext, [CallSessionRingingState], NetworkType), NoError> in
                 return combineLatest(context.account.callSessionManager.ringingStates(), context.account.networkType)
                 |> map { ringingStates, networkType -> (AccountContext, [CallSessionRingingState], NetworkType) in
@@ -189,6 +240,9 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
                 var result: [(AccountContext, CallSessionRingingState, NetworkType)] = []
                 for (context, states, networkType) in ringingStatesByAccount {
                     for state in states {
+                        if sgShouldSuppressIncomingCall(context: context, state: state) {
+                            continue
+                        }
                         result.append((context, state, networkType))
                     }
                 }
@@ -317,6 +371,22 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
     }
     
     private func ringingStatesUpdated(_ ringingStates: [(AccountContext, EnginePeer, CallSessionRingingState, Bool, NetworkType)], enableCallKit: Bool) {
+        // MARK: Swiftgram — hidden chats/accounts (audit deep-06 D4):
+        // a peer/account hidden while its call is already ringing
+        // (filtered out above, so it no longer appears here) must
+        // stop ringing and leave CallKit. Only a still-ringing
+        // incoming call is torn down; an answered call is untouched.
+        if let currentCall = self.currentCall, !currentCall.isOutgoing,
+           sgShouldSuppressIncomingCall(context: currentCall.context, peerId: currentCall.peerId) {
+            let _ = (currentCall.state
+            |> take(1)
+            |> deliverOnMainQueue).start(next: { [weak self] callState in
+                if case .ringing = callState.state {
+                    self?.callKitIntegration?.dropCall(uuid: currentCall.internalId)
+                    let _ = currentCall.hangUp().startStandalone()
+                }
+            })
+        }
         if let firstState = ringingStates.first {
             if self.currentCall == nil && self.currentGroupCall == nil {
                 self.currentCallDisposable.set((combineLatest(
@@ -428,6 +498,16 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
     }
     
     public func requestCall(context: AccountContext, peerId: EnginePeer.Id, isVideo: Bool, endCurrentIfAny: Bool) -> RequestCallResult {
+        // MARK: Swiftgram — hidden chats (audit deep-06 D4): outgoing
+        // backstop. Entry points prompt first (AccountContext /
+        // ApplicationContext.startCall); if the session is still
+        // locked here, refuse without naming the peer in CallKit or
+        // Phone Recents.
+        if HiddenChatOpenGate.isBlocked(peerIdValue: peerId.toInt64(),
+                                        accountId: context.account.id.int64,
+                                        accountPeerIdValue: context.account.peerId.toInt64()) {
+            return .alreadyInProgress(.external)
+        }
         var alreadyInCallType: CallAlreadyInProgressType?
         
         if let call = self.currentCall {
@@ -594,6 +674,15 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
         isVideo: Bool,
         internalId: CallSessionInternalId = CallSessionInternalId()
     ) -> Signal<Bool, NoError> {
+        // MARK: Swiftgram — hidden chats (audit deep-06 D4): CallKit /
+        // Siri start-call actions reach here directly; refuse a
+        // hidden/lock-flagged peer while the session is locked so no
+        // named outgoing call reaches CallKit/Recents.
+        if HiddenChatOpenGate.isBlocked(peerIdValue: peerId.toInt64(),
+                                        accountId: context.account.id.int64,
+                                        accountPeerIdValue: context.account.peerId.toInt64()) {
+            return .single(false)
+        }
         let (presentationData, present, openSettings) = self.getDeviceAccessData()
         
         let accessEnabledSignal: Signal<Bool, NoError> = Signal { subscriber in
@@ -932,6 +1021,12 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
     }
     
     public func scheduleGroupCall(context: AccountContext, peerId: EnginePeer.Id, endCurrentIfAny: Bool, parentController: ViewController) -> RequestScheduleGroupCallResult {
+        // MARK: Swiftgram — hidden chats (audit deep-06 D4).
+        if HiddenChatOpenGate.isBlocked(peerIdValue: peerId.toInt64(),
+                                        accountId: context.account.id.int64,
+                                        accountPeerIdValue: context.account.peerId.toInt64()) {
+            return .alreadyInProgress(.external)
+        }
         let begin: () -> Void = { [weak self, weak parentController] in
             guard let parentController else {
                 return
@@ -982,6 +1077,13 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
     }
     
     public func joinGroupCall(context: AccountContext, peerId: EnginePeer.Id, invite: String?, requestJoinAsPeerId: ((@escaping (EnginePeer.Id?) -> Void) -> Void)?, initialCall: EngineGroupCallDescription, endCurrentIfAny: Bool) -> JoinGroupCallManagerResult {
+        // MARK: Swiftgram — hidden chats (audit deep-06 D4): joining
+        // a hidden group's voice chat names it in call UI/CallKit.
+        if HiddenChatOpenGate.isBlocked(peerIdValue: peerId.toInt64(),
+                                        accountId: context.account.id.int64,
+                                        accountPeerIdValue: context.account.peerId.toInt64()) {
+            return .alreadyInProgress(.external)
+        }
         let begin: () -> Void = { [weak self] in
             if let requestJoinAsPeerId = requestJoinAsPeerId, (initialCall.isStream == nil || initialCall.isStream == false) {
                 requestJoinAsPeerId({ joinAsPeerId in

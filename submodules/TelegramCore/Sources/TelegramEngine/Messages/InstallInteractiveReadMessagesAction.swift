@@ -2,9 +2,20 @@ import Foundation
 import Postbox
 internal import TelegramApi
 import SwiftSignalKit
+import SGGhostRead
 
 func _internal_installInteractiveReadMessagesAction(postbox: Postbox, stateManager: AccountStateManager, peerId: PeerId, threadId: Int64?) -> Disposable {
     return postbox.installStoreMessageAction(peerId: peerId, { messages, transaction in
+        // Ghost Mode G2 (audit 03 #10): gate INSIDE the installed action,
+        // not only at install time. The action can stay installed across a
+        // ghost flip (chat open in another tab), and without this guard
+        // every arriving mention/reaction/poll vote queued a consume
+        // receipt and thread read state advanced while ghost was on.
+        // Returning early leaves messages fully unread, matching the
+        // central funnel's behaviour.
+        guard GhostReadGate.shouldSendMessageContentsRead() else {
+            return
+        }
         var consumeMessageIds: [MessageId] = []
         var readReactionOrPollVotesIds: [MessageId] = []
         
@@ -185,6 +196,12 @@ private final class StoreOrUpdateMessageActionImpl: StoreOrUpdateMessageAction {
     }
     
     func addOrUpdate(messages: [StoreMessage], transaction: Transaction) {
+        // Ghost Mode G2 (audit 03 #10): same in-action gate as above —
+        // an action installed before ghost was enabled must not queue
+        // .readReactionOrPollVote receipts while ghost is on.
+        guard GhostReadGate.shouldSendMessageContentsRead() else {
+            return
+        }
         var readReactionIds: [MessageId: [ReactionsMessageAttribute.RecentPeer]] = [:]
         var readPollVoteIds = Set<MessageId>()
         

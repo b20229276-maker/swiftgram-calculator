@@ -97,8 +97,13 @@ public enum PatternLockPattern {
 ///   stronger KDF can be introduced as version 2 with migration.
 /// - Records live in the Keychain (service `org.telegram.patternlock.v1`,
 ///   `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, not synchronizable,
-///   no access group: main-app only by design — the pattern lock is not
-///   offered in extensions, unlike the stock passcode).
+///   in the app-group access group `group.<base bundle id>` when that
+///   entitlement is granted (deep-07 §6): the group string is
+///   team-independent, so re-signing with a different certificate does
+///   not orphan the record. Legacy records in the team-default group
+///   are migrated on first read/write. Without the group entitlement
+///   the team-default group is used (graceful fallback; record is then
+///   team-bound until a grouped signing migrates it).
 /// - Failed attempts mirror the stock lock (`PasscodeCredentialStore`):
 ///   6 failures → 60-second cooldown, attempt state persisted in the
 ///   Keychain, cleared on success, boot-aware (a reboot keeps the
@@ -151,7 +156,30 @@ public final class PatternLockStore: @unchecked Sendable {
     // MARK: - Enrollment
 
     public func isEnrolled() -> Bool {
+        // Fail-safe for the app-lock presentation decision: a corrupt or
+        // unreadable record reads as "not enrolled" so the PIN screen is
+        // offered instead of a pattern that can never verify. Settings
+        // must use `enrollmentState()` so a corrupt record is shown as
+        // enrolled-and-removable, not as first-time setup (audit M3).
         return (try? self.readRecord()) != nil
+    }
+
+    public enum EnrollmentState: Equatable {
+        case enrolled
+        case notEnrolled
+        /// A record exists (or the Keychain read failed) but it cannot be
+        /// used: corrupt shape, out-of-range iteration count, or a
+        /// Keychain error. PIN-authenticated reset/remove must still be
+        /// offered for this state (audit C2/C3/H4).
+        case unavailable
+    }
+
+    public func enrollmentState() -> EnrollmentState {
+        do {
+            return try self.readRecord() != nil ? .enrolled : .notEnrolled
+        } catch {
+            return .unavailable
+        }
     }
 
     /// Stores a new pattern, replacing any previous one for this scope, and
@@ -164,15 +192,23 @@ public final class PatternLockStore: @unchecked Sendable {
         let digest = Self.hash(pattern: PatternLockPattern.canonicalData(pattern), salt: salt, iterations: Self.hashIterations)
         let record = Record(salt: salt, iterations: Self.hashIterations, digest: digest)
         try self.write(data: JSONEncoder().encode(record), account: self.recordAccount)
-        try self.remove(account: self.attemptsAccount)
+        // Best-effort (audit M2): the new pattern is already live, so a
+        // failure to clear the attempts record must not report enrollment
+        // as failed (the user would believe the old pattern still works).
+        // A stale attempts record only imposes at most one cooldown.
+        try? self.remove(account: self.attemptsAccount)
     }
 
     /// Removes the enrolled pattern for this scope and clears its failure
     /// counter. Callers must have authenticated the user first (same rule
     /// as `setPattern`).
     public func removePattern() throws {
+        // Deletes by account, independent of record contents, so a
+        // corrupt/unusable record is always removable through the
+        // PIN-authenticated settings path (audit C2/C3).
         try self.remove(account: self.recordAccount)
-        try self.remove(account: self.attemptsAccount)
+        // Best-effort (audit M2): the credential is already gone.
+        try? self.remove(account: self.attemptsAccount)
     }
 
     // MARK: - Verification (with stock-matching failure handling)
@@ -204,10 +240,15 @@ public final class PatternLockStore: @unchecked Sendable {
 
         let digest = Self.hash(pattern: PatternLockPattern.canonicalData(pattern), salt: record.salt, iterations: record.iterations)
         if Self.constantTimeEqual(digest, record.digest) {
-            try self.remove(account: self.attemptsAccount)
+            // Best-effort (audit M2): a correct pattern must not be
+            // reported as wrong because clearing attempts failed.
+            try? self.remove(account: self.attemptsAccount)
             return true
         } else {
-            try self.recordFailure()
+            // A bookkeeping failure must not mask the mismatch (audit
+            // M2); the view controller imposes an in-memory cooldown so
+            // repeated write failures cannot grant unlimited guesses.
+            try? self.recordFailure()
             throw PatternLockError.mismatch
         }
     }
@@ -253,18 +294,40 @@ public final class PatternLockStore: @unchecked Sendable {
         guard let data = try self.read(account: self.attemptsAccount) else {
             return AttemptsRecord(boot: self.clock().boot)
         }
+        let now = self.clock()
         guard var value = try? JSONDecoder().decode(AttemptsRecord.self, from: data),
               (0...1_000_000).contains(value.count),
               value.deadlineUptime.isFinite, value.deadlineUptime >= 0 else {
-            throw PatternLockError.storageFailure
+            // Self-healing (audit C3): a corrupt attempts record must not
+            // make the pattern permanently unusable/unremovable. Replace
+            // it with a record at the cooldown threshold imposing one
+            // full cooldown, then normal operation resumes. An attacker
+            // who corrupts the record gains nothing (they get a cooldown,
+            // not a reset counter). The healed value is returned even if
+            // the rewrite fails, so verification is never blocked forever
+            // by this record; PIN-authenticated removal also remains.
+            let healed = AttemptsRecord(
+                count: Self.maxFailuresBeforeCooldown,
+                boot: now.boot,
+                deadlineUptime: now.uptime + Self.cooldownSeconds
+            )
+            if let encoded = try? JSONEncoder().encode(healed) {
+                try? self.write(data: encoded, account: self.attemptsAccount)
+            }
+            return healed
         }
-        let now = self.clock()
         if value.boot != now.boot {
             // New boot: same rule as the stock store — the cooldown restarts
             // at the full 60 s when the threshold had been reached.
             value.boot = now.boot
             value.deadlineUptime = value.count >= Self.maxFailuresBeforeCooldown ? now.uptime + Self.cooldownSeconds : 0
-            try self.write(data: JSONEncoder().encode(value), account: self.attemptsAccount)
+            try? self.write(data: JSONEncoder().encode(value), account: self.attemptsAccount)
+        } else if value.deadlineUptime > now.uptime + Self.cooldownSeconds {
+            // A deadline further out than one cooldown (corruption or
+            // tampering) would otherwise clamp the reported remaining
+            // time at 60 s effectively forever. Clamp it to one cooldown.
+            value.deadlineUptime = now.uptime + Self.cooldownSeconds
+            try? self.write(data: JSONEncoder().encode(value), account: self.attemptsAccount)
         }
         return value
     }
@@ -285,39 +348,150 @@ public final class PatternLockStore: @unchecked Sendable {
         guard let record = try? JSONDecoder().decode(Record.self, from: data),
               record.version == 1,
               record.salt.count == 16,
-              record.iterations >= 1,
+              // Bounded (audit H4): an unbounded stored count (corruption
+              // or a planted item) would hang verification effectively
+              // forever. Out-of-range is storageFailure, recoverable via
+              // the PIN-authenticated reset/remove path.
+              (1...1_000_000).contains(record.iterations),
               record.digest.count == 32 else {
             throw PatternLockError.storageFailure
         }
         return record
     }
 
-    private func read(account: String) throws -> Data? {
-        let query: [String: Any] = [
+    // MARK: - Keychain access group (deep-07 §6)
+    //
+    // The preferred group is `group.<base bundle id>` -- the same
+    // team-independent group the stock passcode uses -- so a re-sign
+    // with a different certificate/team does not orphan the pattern
+    // record or the attempts record. It is only usable when the
+    // app-group entitlement is actually granted, which the container
+    // lookup tests. SGPatternLock deliberately has no dependencies, so
+    // the group id is derived from the bundle id here (stripping an
+    // appex suffix) instead of importing SGAppGroupIdentifier.
+    private static var preferredAccessGroup: String? {
+        guard let bundleId = Bundle.main.bundleIdentifier else { return nil }
+        var baseBundleId = bundleId
+        if Bundle.main.bundlePath.hasSuffix(".appex"),
+           let lastDot = bundleId.range(of: ".", options: [.backwards]) {
+            baseBundleId = String(bundleId[..<lastDot.lowerBound])
+        }
+        let group = "group.\(baseBundleId)"
+        guard FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) != nil else {
+            return nil
+        }
+        return group
+    }
+
+    private func baseQuery(account: String, accessGroup: String?) -> [String: Any] {
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.service,
             kSecAttrAccount as String: account,
             kSecAttrSynchronizable as String: false,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
         ]
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        return query
+    }
+
+    /// All copies of `account` outside `preferred` (legacy team-default
+    /// group records), as (accessGroup, data) pairs. A query without an
+    /// access group searches every group this process may access.
+    private func legacyCopies(account: String, excluding preferred: String) -> [(accessGroup: String, data: Data?)] {
+        var query = self.baseQuery(account: account, accessGroup: nil)
+        query[kSecReturnAttributes as String] = true
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitAll
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let items = result as? [[String: Any]] else {
+            return []
+        }
+        return items.compactMap { item in
+            guard let group = item[kSecAttrAccessGroup as String] as? String,
+                  group != preferred else {
+                return nil
+            }
+            return (accessGroup: group, data: item[kSecValueData as String] as? Data)
+        }
+    }
+
+    private func deleteCopies(account: String, accessGroups: [String]) {
+        for group in accessGroups {
+            _ = SecItemDelete(self.baseQuery(account: account, accessGroup: group) as CFDictionary)
+        }
+    }
+
+    private func read(account: String) throws -> Data? {
+        let preferred = Self.preferredAccessGroup
+        var query = self.baseQuery(account: account, accessGroup: preferred)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data else {
+        if status == errSecSuccess, let data = result as? Data {
+            return data
+        }
+        if status != errSecItemNotFound && preferred == nil {
             throw PatternLockError.storageFailure
         }
-        return data
+        // Migration read (deep-07 §6): nothing in the app-group group
+        // yet -- look for a legacy team-default-group record, copy it
+        // into the group, and only then delete the legacy copy. The
+        // data is returned even if migration fails, so verification is
+        // never blocked by it; the next read/write retries.
+        guard let preferred else { return nil }
+        for legacy in self.legacyCopies(account: account, excluding: preferred) {
+            guard let data = legacy.data else { continue }
+            if (try? self.write(data: data, account: account)) != nil {
+                self.deleteCopies(account: account, accessGroups: [legacy.accessGroup])
+            }
+            return data
+        }
+        if status != errSecItemNotFound {
+            throw PatternLockError.storageFailure
+        }
+        return nil
     }
 
     private func write(data: Data, account: String) throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.service,
-            kSecAttrAccount as String: account,
-            kSecAttrSynchronizable as String: false,
+        let preferred = Self.preferredAccessGroup
+        do {
+            try self.write(data: data, account: account, accessGroup: preferred)
+        } catch {
+            // Graceful fallback: group container reachable but the
+            // keychain group not honoured (errSecMissingEntitlement
+            // class) -- keep the record usable in the team-default
+            // group rather than failing enrollment/attempts outright.
+            guard preferred != nil else { throw error }
+            NSLog("[SG.PatternLock] WARNING: app-group keychain write failed; falling back to team-default group")
+            try self.write(data: data, account: account, accessGroup: nil)
+            return
+        }
+        // The grouped copy is live; remove any legacy copies so a stale
+        // team-default record can never resurrect (e.g. attempts reset).
+        if let preferred {
+            self.deleteCopies(account: account,
+                              accessGroups: self.legacyCopies(account: account, excluding: preferred).map { $0.accessGroup })
+        }
+    }
+
+    private func write(data: Data, account: String, accessGroup: String?) throws {
+        let query = self.baseQuery(account: account, accessGroup: accessGroup)
+        // Assert accessibility on every write (audit M4): updating only
+        // the value would preserve weaker attributes of a pre-existing
+        // (planted/restored/migrated) item forever. No
+        // kSecAttrAccessControl is set by design: this is a verifier
+        // hash, and binding it to user presence would break the
+        // pattern-first unlock it exists to serve; offline-guessing
+        // resistance rests on the salted iterated hash (audit M1).
+        let update: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
         ]
-        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
         if status == errSecSuccess { return }
         guard status == errSecItemNotFound else { throw PatternLockError.storageFailure }
         var insert = query
@@ -328,15 +502,28 @@ public final class PatternLockStore: @unchecked Sendable {
     }
 
     private func remove(account: String) throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.service,
-            kSecAttrAccount as String: account,
-            kSecAttrSynchronizable as String: false,
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw PatternLockError.storageFailure
+        // Delete every copy (grouped + legacy) so removal cannot leave
+        // a team-default record behind to resurrect after a re-sign.
+        let preferred = Self.preferredAccessGroup
+        var groups: [String] = []
+        if let preferred {
+            groups.append(preferred)
+            groups.append(contentsOf: self.legacyCopies(account: account, excluding: preferred).map { $0.accessGroup })
         }
+        if groups.isEmpty {
+            let status = SecItemDelete(self.baseQuery(account: account, accessGroup: nil) as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                throw PatternLockError.storageFailure
+            }
+            return
+        }
+        var firstFailure: OSStatus?
+        for group in groups {
+            let status = SecItemDelete(self.baseQuery(account: account, accessGroup: group) as CFDictionary)
+            if status != errSecSuccess && status != errSecItemNotFound && firstFailure == nil {
+                firstFailure = status
+            }
+        }
+        guard firstFailure == nil else { throw PatternLockError.storageFailure }
     }
 }

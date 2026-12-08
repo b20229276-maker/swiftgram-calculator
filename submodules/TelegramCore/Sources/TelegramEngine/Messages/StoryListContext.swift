@@ -1,4 +1,5 @@
 import Foundation
+import SGHiddenChats // MARK: Swiftgram — hidden chats (D9): hashtag story search
 import Postbox
 internal import TelegramApi
 import SwiftSignalKit
@@ -2807,17 +2808,66 @@ public final class SearchStoryListContext: StoryListContext {
     
 
     public var state: Signal<State, NoError> {
-        return impl.signalWith { impl, subscriber in
+        let accountId = self.accountId
+        let source = self.source
+        let rawState: Signal<State, NoError> = impl.signalWith { impl, subscriber in
             return impl.state.start(next: subscriber.putNext)
         }
+        // D9: hashtag/media-area story search never surfaces a hidden
+        // peer's story (or a story authored/forwarded from a hidden
+        // peer); totalCount is reduced by hidden items actually loaded.
+        // Re-emits on hide/unhide. A search scoped to a hidden peer is
+        // empty while locked and full only in the unlocked session.
+        return combineLatest(rawState, sgHiddenChatsDidChangeSignal())
+        |> map { state, _ -> State in
+            let hidden = HiddenChatStore.filterPeerIdSet(accountId: accountId)
+            guard !hidden.isEmpty else {
+                return state
+            }
+            if case let .hashtag(scopedPeerId?, _) = source, hidden.contains(scopedPeerId.toInt64()) {
+                if HiddenChatPasscodeManager.shared.isSessionUnlocked {
+                    return state
+                }
+                var emptyState = state
+                emptyState.items = []
+                emptyState.totalCount = 0
+                emptyState.loadMoreToken = nil
+                return emptyState
+            }
+            var visibleItems: [State.Item] = []
+            var hiddenCount = 0
+            for item in state.items {
+                let authorId = item.storyItem.author?.id
+                var forwardPeerId: EnginePeer.Id?
+                if let forwardInfo = item.storyItem.forwardInfo, case let .known(forwardPeer, _, _) = forwardInfo {
+                    forwardPeerId = forwardPeer.id
+                }
+                if hidden.contains(item.id.peerId.toInt64()) || hidden.contains(item.peer?.id.toInt64() ?? 0) || hidden.contains(authorId?.toInt64() ?? 0) || hidden.contains(forwardPeerId?.toInt64() ?? 0) {
+                    hiddenCount += 1
+                } else {
+                    visibleItems.append(item)
+                }
+            }
+            guard hiddenCount > 0 else {
+                return state
+            }
+            var filteredState = state
+            filteredState.items = visibleItems
+            filteredState.totalCount = max(visibleItems.count, state.totalCount - hiddenCount)
+            return filteredState
+        }
     }
-    
+
     private let queue: Queue
     private let impl: QueueLocalObject<Impl>
-    
+    private let accountId: Int64
+    private let source: Source
+
     public init(account: Account, source: Source) {
         let queue = Queue.mainQueue()
         self.queue = queue
+        self.accountId = account.id.int64
+        self.source = source
         self.impl = QueueLocalObject(queue: queue, generate: {
             return Impl(queue: queue, account: account, source: source)
         })

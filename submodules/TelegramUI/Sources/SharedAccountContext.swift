@@ -4,6 +4,7 @@ import SGPayWall
 import SGProUI
 import SGSimpleSettings
 import SGHiddenAccounts // MARK: Swiftgram — hidden accounts (H2)
+import SGHiddenChats // MARK: Swiftgram — hidden chats central gate (audit deep-06 D1)
 //
 import Foundation
 import UIKit
@@ -844,13 +845,25 @@ public final class SharedAccountContextImpl: SharedAccountContext {
                     }
                 }
                 var primary: AccountContext?
-                if let primaryId = primaryId {
+                // MARK: Swiftgram — hidden accounts (audit 09 B1): a
+                // hidden account must NEVER become primary. The old
+                // fallback (`accounts.first`, unfiltered) promoted the
+                // hidden account when the visible account logged out,
+                // opening the app straight into it; a persisted current
+                // record pointing at a hidden account did the same.
+                // Choose the first VISIBLE account; if only hidden
+                // accounts remain, primary stays nil and the
+                // `beginNewAuth` path below runs instead of revealing
+                // one. (The current account can never be hidden through
+                // the UI, so this only fires after logout/removal or a
+                // stale/bypassed current record.)
+                if let primaryId = primaryId, !SGHiddenAccounts.shared.isAccountHidden(primaryId.int64) {
                     if let index = self.activeAccountsValue?.accounts.firstIndex(where: { $0.0 == primaryId }) {
                         primary = self.activeAccountsValue?.accounts[index].1
                     }
                 }
                 if primary == nil && !self.activeAccountsValue!.accounts.isEmpty {
-                    primary = self.activeAccountsValue!.accounts.first?.1
+                    primary = self.activeAccountsValue!.accounts.first(where: { !SGHiddenAccounts.shared.isAccountHidden($0.0.int64) })?.1
                 }
                 if primary !== self.activeAccountsValue!.primary {
                     hadUpdates = true
@@ -903,6 +916,21 @@ public final class SharedAccountContextImpl: SharedAccountContext {
             }
         })
         
+        // MARK: Swiftgram — hidden accounts (audit 09 B2/B5): feeds
+        // that filter by hidden/muted state must re-emit when that
+        // state changes, not only when the account list changes —
+        // otherwise hiding/muting an account leaves it ringing /
+        // indexed / in the widget until restart.
+        let sgHiddenAccountsChanged: Signal<Void, NoError> = Signal<Void, NoError>.single(())
+        |> then(Signal<Void, NoError> { subscriber in
+            let observer = NotificationCenter.default.addObserver(forName: SGHiddenAccounts.didChangeNotification, object: nil, queue: nil) { _ in
+                subscriber.putNext(())
+            }
+            return ActionDisposable {
+                NotificationCenter.default.removeObserver(observer)
+            }
+        })
+
         if let mainWindow = mainWindow, applicationBindings.isMainApp {
             let webProxyCarrierHost = WebProxyCarrierWindowHost(containerView: mainWindow.hostView.containerView)
             self.webProxyCarrierHost = webProxyCarrierHost
@@ -932,8 +960,21 @@ public final class SharedAccountContextImpl: SharedAccountContext {
                     return
                 }
                 strongSelf.mediaManager.playlistControl(.playback(.play), type: nil)
-            }, audioSession: self.mediaManager.audioSession, activeAccounts: self.activeAccountContexts |> map { _, accounts, _ in
-                return Array(accounts.map({ $0.1 }))
+            }, audioSession: self.mediaManager.audioSession, activeAccounts: combineLatest(self.activeAccountContexts, sgHiddenAccountsChanged) |> map { activeAccounts, _ in
+                // MARK: Swiftgram — hidden accounts (audit 09 B2):
+                // PresentationCallManager subscribes to ringing states
+                // for every account in this feed and presents them via
+                // CallKit. Hidden AND muted accounts are excluded, so
+                // a call to one never rings or shows caller identity,
+                // and hide/mute takes effect immediately via
+                // `sgHiddenAccountsChanged`. This feed is ringing-only;
+                // outgoing calls do not use it.
+                return activeAccounts.accounts.compactMap { account -> AccountContext? in
+                    if SGHiddenAccounts.shared.shouldSuppressNotification(forAccountId: account.0.int64) {
+                        return nil
+                    }
+                    return account.1
+                }
             })
             self.callManager = callManager
             
@@ -1139,20 +1180,23 @@ public final class SharedAccountContextImpl: SharedAccountContext {
         self.updateNotificationTokensRegistration()
         
         if applicationBindings.isMainApp {
-            self.widgetDataContext = WidgetDataContext(basePath: self.basePath, inForeground: self.applicationBindings.applicationInForeground, activeAccounts: self.activeAccountContexts
-            |> map { _, accounts, _ in
-                return accounts.map { $0.1.account }
-            }, presentationData: self.presentationData, appLockContext: self.appLockContext as! AppLockContextImpl)
+            // Calculator disguise: the Widget extension does not ship, so
+            // WidgetDataContext is never created — no widget peer data is
+            // written to the app-group container and no timeline reloads
+            // are requested. (Property stays nil; nothing reads it.)
             
             let enableSpotlight = accountManager.sharedData(keys: Set([ApplicationSpecificSharedDataKeys.intentsSettings]))
             |> map { sharedData -> Bool in
-                let intentsSettings: IntentsSettings = sharedData.entries[ApplicationSpecificSharedDataKeys.intentsSettings]?.get(IntentsSettings.self) ?? .defaultSettings
-                return intentsSettings.contacts
+                let _: IntentsSettings = sharedData.entries[ApplicationSpecificSharedDataKeys.intentsSettings]?.get(IntentsSettings.self) ?? .defaultSettings
+                // Calculator disguise: Intents/Spotlight settings entry is
+                // removed and Siri does not ship; never index chats or
+                // contacts into Spotlight (default was contacts=true).
+                return false
             }
             |> distinctUntilChanged
-            self.spotlightDataContext = SpotlightDataContext(appBasePath: applicationBindings.containerPath, accountManager: accountManager, accounts: combineLatest(enableSpotlight, self.activeAccountContexts
-            |> map { _, accounts, _ in
-                return accounts.map { _, account, _ in
+            self.spotlightDataContext = SpotlightDataContext(appBasePath: applicationBindings.containerPath, accountManager: accountManager, accounts: combineLatest(enableSpotlight, combineLatest(self.activeAccountContexts, sgHiddenAccountsChanged)
+            |> map { activeAccounts, _ in
+                return activeAccounts.accounts.map { _, account, _ in
                     return account.account
                 }
             }) |> map { enableSpotlight, accounts in
@@ -2021,7 +2065,27 @@ public final class SharedAccountContextImpl: SharedAccountContext {
     }
     
     public func navigateToChat(accountId: AccountRecordId, peerId: EnginePeer.Id, messageId: EngineMessage.Id?) {
-        self.navigateToChatImpl(accountId, peerId, messageId, true)
+        // MARK: Swiftgram — hidden accounts/chats (audit deep-06 D1):
+        // this is the notification / widget / `tg://localpeer` deep-link
+        // entry point. A hidden account is refused outright (matching
+        // switchToAccount, which navigation previously never called);
+        // a hidden or lock-flagged peer in a visible account prompts
+        // for the hidden-chats passcode first. Fail closed when there
+        // is no presenter.
+        if SGHiddenAccounts.shared.isAccountHidden(accountId.int64) {
+            return
+        }
+        let accountPeerIdValue = self.activeAccountsValue?.accounts.first(where: { $0.0 == accountId })?.1.account.peerId.toInt64()
+        let presenter: UIViewController? = (self.mainWindow?.viewController as? NavigationController)?.viewControllers.last
+            ?? (self.mainWindow?.viewController as? UIViewController)
+        HiddenChatOpenGate.gateOpen(
+            peerIdValue: peerId.toInt64(),
+            accountId: accountId.int64,
+            accountPeerIdValue: accountPeerIdValue,
+            presenter: presenter
+        ) { [weak self] in
+            self?.navigateToChatImpl(accountId, peerId, messageId, true)
+        }
     }
     
     public func messageFromPreloadedChatHistoryViewForLocation(id: EngineMessage.Id, location: ChatHistoryLocationInput, context: AccountContext, chatLocation: ChatLocation, subject: ChatControllerSubject?, chatLocationContextHolder: Atomic<ChatLocationContextHolder?>, tag: EngineHistoryViewInputTag?) -> Signal<(EngineMessage.Index?, Bool), NoError> {
@@ -2154,12 +2218,33 @@ public final class SharedAccountContextImpl: SharedAccountContext {
     }
     
     public func makePeerInfoController(context: AccountContext, updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)?, peer: EnginePeer, mode: PeerInfoControllerMode, avatarInitiallyExpanded: Bool, fromChat: Bool, requestsContext: PeerInvitationImportersContext?) -> ViewController? {
+        // MARK: Swiftgram — hidden chats (audit deep-06 D1): profile
+        // choke point (mention taps, member rows, reaction/poll lists,
+        // blocked/privacy rows, storage rows…). This factory is
+        // synchronous and has no presenter, so it refuses (nil, which
+        // every caller already handles) while the peer is hidden or
+        // lock-flagged and the session is locked. Opening the chat
+        // itself prompts via navigateToChatController; after that
+        // unlock, profiles open normally. Own peer (Settings / Saved
+        // Messages profile) is exempt inside the gate.
+        if HiddenChatOpenGate.isBlocked(peerIdValue: peer.id.toInt64(),
+                                        accountId: context.account.id.int64,
+                                        accountPeerIdValue: context.account.peerId.toInt64()) {
+            return nil
+        }
         let controller = peerInfoControllerImpl(context: context, updatedPresentationData: updatedPresentationData, peer: peer, mode: mode, avatarInitiallyExpanded: avatarInitiallyExpanded, isOpenedFromChat: fromChat)
         controller?.navigationPresentation = .modalInLargeLayout
         return controller
     }
     
     public func makeChannelAdminController(context: AccountContext, peerId: EnginePeer.Id, adminId: EnginePeer.Id, initialParticipant: ChannelParticipant) -> ViewController? {
+        // MARK: Swiftgram — hidden chats (audit deep-06 D1): admin
+        // screens name both the channel and the admin peer.
+        if HiddenChatOpenGate.isBlocked(peerIdValues: [peerId.toInt64(), adminId.toInt64()],
+                                        accountId: context.account.id.int64,
+                                        accountPeerIdValue: context.account.peerId.toInt64()) {
+            return nil
+        }
         let controller = channelAdminController(context: context, peerId: peerId, adminId: adminId, initialParticipant: initialParticipant, updated: { _ in }, upgradedToSupergroup: { _, _ in }, transferedOwnership: { _ in })
         return controller
     }
@@ -2170,6 +2255,15 @@ public final class SharedAccountContextImpl: SharedAccountContext {
     }
     
     public func openCreateGroupCallUI(context: AccountContext, peerIds: [EnginePeer.Id], parentController: ViewController) {
+        // MARK: Swiftgram — hidden chats (audit deep-06 D1/D4): a
+        // hidden peer must not be named in a call-creation flow while
+        // the session is locked. From inside the revealed chat the
+        // session is unlocked and this passes.
+        if HiddenChatOpenGate.isBlocked(peerIdValues: peerIds.map { $0.toInt64() },
+                                        accountId: context.account.id.int64,
+                                        accountPeerIdValue: context.account.peerId.toInt64()) {
+            return
+        }
         let _ = (context.engine.data.get(
             EngineDataList(peerIds.map(TelegramEngine.EngineData.Item.Peer.Peer.init(id:)))
         )
@@ -2473,6 +2567,29 @@ public final class SharedAccountContextImpl: SharedAccountContext {
     }
 
     public func makeChatController(context: AccountContext, chatLocation: ChatLocation, subject: ChatControllerSubject?, botStart: ChatControllerInitialBotStart?, mode: ChatControllerPresentationMode, params: ChatControllerParams?) -> ChatController {
+        // MARK: Swiftgram — hidden chats (audit deep-06 D1): direct
+        // factory used for long-press previews, embedded panes and
+        // several push paths that bypass navigateToChatController.
+        // It is synchronous and non-optional, so while the target is
+        // hidden/lock-flagged and the session is locked it returns a
+        // Saved Messages controller with subject/bot-start dropped
+        // instead of the hidden chat: fail closed, no history or
+        // identity shown, and nothing can be sent to the hidden peer
+        // through it. Thread id is gated too (Saved-Messages topic /
+        // monoforum sub-peer packed id; forum topic message ids
+        // cannot collide with packed peer ids).
+        var gatedPeerIdValues: [Int64] = []
+        if let peerId = chatLocation.peerId {
+            gatedPeerIdValues.append(peerId.toInt64())
+        }
+        if let threadId = chatLocation.threadId {
+            gatedPeerIdValues.append(threadId)
+        }
+        if HiddenChatOpenGate.isBlocked(peerIdValues: gatedPeerIdValues,
+                                        accountId: context.account.id.int64,
+                                        accountPeerIdValue: context.account.peerId.toInt64()) {
+            return ChatControllerImpl(context: context, chatLocation: .peer(id: context.account.peerId), subject: nil, botStart: nil, mode: mode, params: params)
+        }
         return ChatControllerImpl(context: context, chatLocation: chatLocation, subject: subject, botStart: botStart, mode: mode, params: params)
     }
     

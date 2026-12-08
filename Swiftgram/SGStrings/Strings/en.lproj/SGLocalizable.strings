@@ -53,6 +53,8 @@
 "Settings.GhostMode.HideTyping" = "Hide Typing";
 "Settings.GhostMode.HideTyping.Notice" = "Your status like typing, sending, recording etc... will not be sent to others";
 "Settings.GhostMode.Warning" = "Sending a message will make you appear online again, even while Ghost Mode is on.";
+"Settings.GhostMode.ServerSends.Title" = "Ghost Mode cannot stop server-side sends";
+"Settings.GhostMode.ServerSends.Notice" = "Ghost Mode hides this device, but Telegram's servers can still send on your behalf: scheduled messages (including repeating ones) will still be delivered at their scheduled time, business greeting/away messages can still reply automatically, and a connected business bot can still read and reply for you. Before relying on Ghost Mode, check and cancel or pause anything you do not want sent: scheduled messages in each chat, business greeting/away messages, and the connected bot. Turning Ghost Mode on does not recall or pause any of them. An active live-location share is stopped when Ghost Mode is enabled and must be started again manually.";
 "Settings.GhostMode.HideNextViews" = "Hide Next Views";
 "Settings.GhostMode.HideNextViews.Remaining" = "Hide Next Views — %@ remaining";
 "Settings.GhostMode.HideNextViews.Notice" = "Hide my views in the next 25 minutes. This device only — it cannot hide views already sent, or views sent from another device.";
@@ -314,8 +316,9 @@
 "Settings.BackupRestore.Reset.Notice" = "Resets all Swiftgram settings, ghost mode, favourite-message categories and dialog categories to their defaults. Your hidden chats, hidden accounts and passcodes are NOT affected.";
 
 /* Worker 3 settings rows — hidden chats / hidden accounts / pattern lock (w9–w11).
-   English only, like the Ghost Mode keys above; other locales fall back to the
-   key itself until translated through the normal localisation workflow. */
+   Locales without a translation fall back to this English text
+   (SGFallbackLocale = "en"), never to the raw key. Arabic is complete
+   as of audit D10-09. */
 "Settings.Hidden.Header" = "HIDDEN CHATS & ACCOUNTS";
 "Settings.Hidden.ChatsPasscode" = "Hidden Chats Passcode";
 "Settings.Hidden.ChatsPasscode.Set" = "Passcode set";
@@ -330,3 +333,15 @@
 "Settings.PatternLock.Enrolled" = "Enrolled";
 "Settings.PatternLock.NotEnrolled" = "Not enrolled";
 "Settings.PatternLock.Remove" = "Turn Off Pattern";
+
+/* Audit D10-02/D10-06/D10-16/D10-21 rows */
+"Settings.FolderTabs.HideTabs" = "Hide Folder Tabs";
+"Settings.FolderTabs.ShowOnBottom" = "Show Folder Tabs on Bottom";
+"Settings.FolderTabs.Notice" = "Folder tabs are the folder names above the chat list. Hiding them does not delete any folder.";
+"Settings.ProForward.HideNamesDefault" = "Pro Forward: Hide Sender Names";
+"Settings.ProForward.HideNamesDefault.Notice" = "When forwarding with Pro Forward, hide the original sender's name by default.";
+"Settings.Hidden.ShowInShareList" = "Show Hidden Chats in Share List";
+"Settings.Hidden.ShowInShareList.Notice" = "Hidden chats will be visible in the share and direct-forward list. Off by default.";
+"Settings.GhostMode.StoryStealth.Unavailable" = "Story stealth mode is not available for this account yet. It works with Ghost Mode off, but Telegram must grant it (it may require Premium).";
+"Settings.ForceTCP" = "Force TCP";
+"ContextMenu.Json" = "JSON";

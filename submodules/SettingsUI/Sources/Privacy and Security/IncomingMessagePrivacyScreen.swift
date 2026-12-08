@@ -1,4 +1,5 @@
 import Foundation
+import SGHiddenChats // MARK: Swiftgram — hidden chats (D7)
 import UIKit
 import Display
 import SwiftSignalKit
@@ -191,7 +192,7 @@ private struct IncomingMessagePrivacyScreenState: Equatable {
     var disableFor: [EnginePeer.Id: SelectivePrivacyPeer]
 }
 
-private func incomingMessagePrivacyScreenEntries(presentationData: PresentationData, state: IncomingMessagePrivacyScreenState, enableSetting: Bool, isPremium: Bool, configuration: StarsSubscriptionConfiguration) -> [GlobalAutoremoveEntry] {
+private func incomingMessagePrivacyScreenEntries(presentationData: PresentationData, state: IncomingMessagePrivacyScreenState, enableSetting: Bool, isPremium: Bool, configuration: StarsSubscriptionConfiguration, accountId: Int64) -> [GlobalAutoremoveEntry] {
     var entries: [GlobalAutoremoveEntry] = []
     
     entries.append(.header)
@@ -214,7 +215,8 @@ private func incomingMessagePrivacyScreenEntries(presentationData: PresentationD
         
         if isPremium {
             entries.append(.exceptionsHeader)
-            entries.append(.exceptions(count: state.disableFor.count))
+            let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: accountId)
+            entries.append(.exceptions(count: state.disableFor.keys.filter { !hiddenPeerIds.contains($0.toInt64()) }.count))
             entries.append(.exceptionsInfo)
         }
     } else {
@@ -426,14 +428,15 @@ public func incomingMessagePrivacyScreen(context: AccountContext, value: GlobalP
     let signal = combineLatest(queue: .mainQueue(),
         context.sharedContext.presentationData,
         statePromise.get(),
-        enableSetting
+        enableSetting,
+        sgHiddenChatsDidChangeSignal()
     )
-    |> map { presentationData, state, enableSetting -> (ItemListControllerState, (ItemListNodeState, Any)) in
+    |> map { presentationData, state, enableSetting, _ -> (ItemListControllerState, (ItemListNodeState, Any)) in
         let rightNavigationButton: ItemListNavigationButton? = nil
         
         let title: ItemListControllerTitle = .text(presentationData.strings.Privacy_Messages_Title)
         
-        let entries: [GlobalAutoremoveEntry] = incomingMessagePrivacyScreenEntries(presentationData: presentationData, state: state, enableSetting: enableSetting, isPremium: context.isPremium, configuration: configuration)
+        let entries: [GlobalAutoremoveEntry] = incomingMessagePrivacyScreenEntries(presentationData: presentationData, state: state, enableSetting: enableSetting, isPremium: context.isPremium, configuration: configuration, accountId: context.account.id.int64)
         
         let animateChanges = false
         

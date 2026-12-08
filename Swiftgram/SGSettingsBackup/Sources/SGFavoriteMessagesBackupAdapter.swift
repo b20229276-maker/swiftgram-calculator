@@ -57,6 +57,14 @@ public final class SGFavoriteMessagesBackupAdapter: SGFavoriteMessageCategoriesP
         guard backup.accountId == accountId else {
             return false
         }
+        // Audit 14 C2 (import side): drop tags referencing currently
+        // hidden chats (all tags while the passcode session is locked
+        // and the hidden set is indeterminable) so a restore can never
+        // resurrect hidden-chat references. Export already filters;
+        // this covers old/hand-edited files.
+        var backup = backup
+        let filter = SGSettingsBackupSnapshot.hiddenPeerFilter()
+        backup.tags = backup.tags.filter { filter.allows(peerId: $0.peerId) }
         guard let document = FavoriteMessagesBackupSchema.importBackup(backup) else {
             return false
         }

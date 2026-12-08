@@ -13,6 +13,7 @@ sgdeps = [
     "//Swiftgram/SGAppGroupIdentifier:SGAppGroupIdentifier",
     "//Swiftgram/SGSimpleSettings:SGSimpleSettings",
     "//Swiftgram/SGHiddenAccounts:SGHiddenAccounts", # MARK: Swiftgram — hidden accounts (H2)
+    "//Swiftgram/SGHiddenChats:SGHiddenChats", # MARK: Swiftgram — hidden chats central gate (audit deep-06 D1)
     "//Swiftgram/SGFavoriteMessages:SGFavoriteMessages", # MARK: Swiftgram — favourite messages (W13)
     "//Swiftgram/SGProForward:SGProForward", # MARK: Swiftgram — Pro Forward / toast (W15)
     "//Swiftgram/SGCalculatorGate:SGCalculatorGate",
