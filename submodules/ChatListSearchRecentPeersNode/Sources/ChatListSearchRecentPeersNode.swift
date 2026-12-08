@@ -238,11 +238,11 @@ public final class ChatListSearchRecentPeersNode: ASDisplayNode {
         // D5: this grid calls _internal_recentPeers directly, bypassing
         // the filtered engine recentPeers(); filter here (share mode
         // respects the H5 share-sheet opt-in) and re-emit on hide/unhide.
-        let recent: Signal<([EnginePeer], [EnginePeer.Id: (Int32, Bool)], [EnginePeer.Id : EnginePeer.Presence]), NoError> = combineLatest(
+        let recent = combineLatest(
             _internal_recentPeers(accountPeerId: accountPeerId, postbox: stateManager.postbox),
             sgHiddenChatsDidChangeSignal()
         )
-        |> map { value, _ in
+        |> map { value, _ -> RecentPeers in
             switch value {
             case let .peers(peers):
                 let hidden = HiddenChatStore.filterPeerIdSet(accountId: accountId)
@@ -255,7 +255,7 @@ public final class ChatListSearchRecentPeersNode: ASDisplayNode {
                 return value
             }
         }
-        |> filter { value -> Bool in
+        |> filter { (value: RecentPeers) -> Bool in
             switch value {
                 case .disabled:
                     return false
