@@ -8021,7 +8021,7 @@ private final class SGHiddenChatListDataSource: HiddenChatListDataSource {
         if let cached = self.displayNameCache[peerIdValue] {
             return cached
         }
-        let _ = (self.context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: PeerId(peerIdValue)))
+        let _ = (self.context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: EnginePeer.Id(peerIdValue)))
         |> deliverOnMainQueue).start(next: { [weak self] peer in
             guard let self, let peer else {
                 return
@@ -8034,7 +8034,7 @@ private final class SGHiddenChatListDataSource: HiddenChatListDataSource {
 
     func openChat(peerIdValue: Int64, from presenter: UIViewController) {
         presenter.dismiss(animated: true) { [weak self] in
-            self?.node?.openChat(peerId: PeerId(peerIdValue))
+            self?.node?.openChat(peerId: EnginePeer.Id(peerIdValue))
         }
     }
 }
