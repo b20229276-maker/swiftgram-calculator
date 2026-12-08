@@ -526,6 +526,17 @@ public class Window1 {
         self.overlayPresentationContext = GlobalOverlayPresentationContext(statusBarHost: statusBarHost, parentView: self.hostView.containerView)
         self.topPresentationContext = PresentationContext()
         
+        // MARK: Swiftgram — controllers presented into the top context
+        // (PIN/pattern, presentedOverCoveringView) must insert BELOW a
+        // covers-top covering view (calculator gate) if one is installed,
+        // not addSubview above it. Their presentation is already deferred
+        // while gated; this closes the async-ready race.
+        self.topPresentationContext.topLevelSubview = { [weak self] in
+            guard let strongSelf = self, let coveringView = strongSelf.coveringView, coveringView.coversTopPresentationContext, coveringView.superview != nil else {
+                return nil
+            }
+            return coveringView
+        }
         self.presentationContext.topLevelSubview = { [weak self] in
             guard let strongSelf = self else {
                 return nil
@@ -1023,10 +1034,17 @@ public class Window1 {
             return nil
         }
                 
+        // MARK: Swiftgram — a covers-top covering view (calculator gate)
+        // is visually above the top context, so it must also hit-test
+        // first; otherwise a lock screen underneath steals its touches.
+        if let coveringView = self.coveringView, coveringView.coversTopPresentationContext, !coveringView.isHidden, coveringView.superview != nil, coveringView.frame.contains(point) {
+            return coveringView.hitTest(point, with: event)
+        }
+
         if let result = self.topPresentationContext.hitTest(view: self.hostView.containerView, point: point, with: event) {
             return result
         }
-        
+
         if let coveringView = self.coveringView, !coveringView.isHidden, coveringView.superview != nil, coveringView.frame.contains(point) {
             return coveringView.hitTest(point, with: event)
         }
@@ -1259,7 +1277,12 @@ public class Window1 {
                     coveringView.layer.removeAnimation(forKey: "opacity")
                     coveringView.layer.allowsGroupOpacity = false
                     coveringView.alpha = 1.0
-                    if let controller = self.topPresentationContext.controllers.first {
+                    if coveringView.coversTopPresentationContext {
+                        // MARK: Swiftgram — calculator gate: above the top
+                        // presentation context (PIN/pattern lock screens),
+                        // below only the badge (force-hidden while gated).
+                        self.hostView.containerView.insertSubview(coveringView, belowSubview: self.badgeView)
+                    } else if let controller = self.topPresentationContext.controllers.first {
                         self.hostView.containerView.insertSubview(coveringView, belowSubview: controller.0.displayNode.view)
                     } else {
                         self.hostView.containerView.insertSubview(coveringView, belowSubview: self.badgeView)

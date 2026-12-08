@@ -681,7 +681,7 @@ def build(bazel, arguments):
 
     # App Store review rejects a non-public libicucore function, and nothing before it does (ICUImportCheck.py).
     # bazel-bin is this build's configuration now; a --target build makes no .ipa.
-    built_ipa_path = 'bazel-bin/Telegram/Telegram.ipa'
+    built_ipa_path = 'bazel-bin/Telegram/Swiftgram.ipa'  # target produces Swiftgram.ipa (see artifacts copy below); Telegram.ipa never exists, so the ICU check was dead
     if os.path.exists(built_ipa_path) and ICUImportCheck.run([built_ipa_path]) != 0:
         sys.exit(1)
 

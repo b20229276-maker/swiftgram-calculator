@@ -9,7 +9,12 @@ public typealias SGResetPresenter = (UIViewController, @escaping () -> Void) -> 
 
 private func sgDefaultDataPath() throws -> String {
     NSLog("[SG.DBReset] Resolving app-group container")
-    guard let appGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: sgAppGroupIdentifier()) else {
+    // Route through sgAppGroupContainerURL() like the launch path
+    // (AppDelegate): in sandbox-fallback signing (no app-group
+    // entitlement) the data root is the fallback container, and a
+    // direct containerURL lookup always returned nil here, so the
+    // reset dead-ended at Error 2 and its flag was never cleared.
+    guard let appGroupUrl = sgAppGroupContainerURL() else {
         throw NSError(domain: "SG.DBReset", code: 2, userInfo: [NSLocalizedDescriptionKey: "The app-group container is unavailable. Unlock the device and restart the app to retry."])
     }
     return (appGroupUrl.path as NSString).appendingPathComponent("telegram-data")

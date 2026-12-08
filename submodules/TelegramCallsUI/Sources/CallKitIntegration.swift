@@ -10,6 +10,7 @@ import AccountContext
 import TelegramAudio
 import TelegramVoip
 import SGHiddenChats // MARK: Swiftgram — hidden-peer call suppression (audit deep-06 D4)
+import SGCalculatorGate // MARK: Swiftgram — generic caller identity while calculator gate is locked
 
 private let sharedProviderDelegate: CallKitProviderDelegate? = {
     return CallKitProviderDelegate()
@@ -298,9 +299,17 @@ class CallKitProviderDelegate: NSObject, CXProviderDelegate {
             }
         }
 
+        // MARK: Swiftgram — while the calculator gate is locked, a normal
+        // incoming call must not show the caller's name/number on the lock
+        // screen or in Phone Recents (the app is disguised as الحاسبة).
+        // Genericise the identity but still ring/answer normally; only
+        // hidden-peer/account suppression (sgSuppressIdentity) ends the
+        // report immediately below.
+        let sgGenericiseIdentity = sgSuppressIdentity || CalculatorGate.isGateLocked
+
         let update = CXCallUpdate()
         let nativeHandle: CXHandle
-        if sgSuppressIdentity {
+        if sgGenericiseIdentity {
             nativeHandle = CXHandle(type: .generic, value: "\(uuid)")
         } else if let phoneNumber = phoneNumber {
             nativeHandle = CXHandle(type: .phoneNumber, value: phoneNumber)
@@ -308,7 +317,7 @@ class CallKitProviderDelegate: NSObject, CXProviderDelegate {
             nativeHandle = CXHandle(type: .generic, value: handle)
         }
         update.remoteHandle = nativeHandle
-        update.localizedCallerName = sgSuppressIdentity ? "Calculator" : displayTitle
+        update.localizedCallerName = sgGenericiseIdentity ? "Calculator" : displayTitle
         update.supportsHolding = false
         update.supportsGrouping = false
         update.supportsUngrouping = false

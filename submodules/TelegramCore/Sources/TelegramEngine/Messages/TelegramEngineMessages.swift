@@ -1366,6 +1366,10 @@ public extension TelegramEngine {
                 
                 let basicPeerKey = PostboxViewKey.basicPeer(self.account.peerId)
                 let storySubscriptionsKey = PostboxViewKey.storySubscriptions(key: subscriptionsKey)
+                // MARK: Swiftgram — hidden chats: sgHiddenChatsDidChangeSignal()
+                // re-emits on hide/unhide (same pattern as chatList above) so a
+                // newly hidden peer's story ring leaves the row immediately,
+                // without waiting for a Postbox update.
                 return combineLatest(debugTimerSignal |> distinctUntilChanged,
                 self.account.postbox.combinedView(keys: [
                     basicPeerKey,
@@ -1376,8 +1380,9 @@ public extension TelegramEngine {
                     PostboxViewKey.storiesState(
                         key: .local
                     )
-                ]))
-                |> mapToSignal { debugTimer, views -> Signal<EngineStorySubscriptions, NoError> in
+                ]),
+                sgHiddenChatsDidChangeSignal())
+                |> mapToSignal { debugTimer, views, _ -> Signal<EngineStorySubscriptions, NoError> in
                     guard let basicPeerView = views.views[basicPeerKey] as? BasicPeerView, let accountPeer = basicPeerView.peer else {
                         return .single(EngineStorySubscriptions(accountItem: nil, items: [], hasMoreToken: nil))
                     }
@@ -1412,6 +1417,18 @@ public extension TelegramEngine {
                         }
                     }
                     
+                    // MARK: Swiftgram — hidden chats: a hidden peer's story
+                    // ring/name/unseen must never reach the stories row
+                    // (main or archive; `isHidden` here is storiesHidden,
+                    // unrelated). Filter AFTER tempKeepNewlyArchived so its
+                    // previousIdList re-add cannot resurrect a peer hidden
+                    // since it was first seen, and before any per-peer
+                    // story/state/peer views are requested.
+                    let sgHiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: self.account.id.int64)
+                    if !sgHiddenPeerIds.isEmpty {
+                        subscriptionPeerIds = subscriptionPeerIds.filter { !sgHiddenPeerIds.contains($0.toInt64()) }
+                    }
+
                     additionalDataKeys.append(contentsOf: subscriptionPeerIds.map { peerId -> PostboxViewKey in
                         return PostboxViewKey.storyItems(peerId: peerId)
                     })
@@ -1423,7 +1440,9 @@ public extension TelegramEngine {
                     if let view = views.views[PostboxViewKey.storiesState(key: .local)] as? StoryStatesView, let localState = view.value?.get(Stories.LocalState.self) {
                         for item in localState.items {
                             if case let .peer(id) = item.target {
-                                if !additionalPeerIds.contains(id) {
+                                // MARK: Swiftgram — hidden chats: pending-story
+                                // targets must not pull a hidden peer back in.
+                                if !additionalPeerIds.contains(id) && !sgHiddenPeerIds.contains(id.toInt64()) {
                                     additionalPeerIds.append(id)
                                 }
                             }
@@ -1523,6 +1542,12 @@ public extension TelegramEngine {
                         }
                         
                         for peerId in subscriptionPeerIds {
+                            // MARK: Swiftgram — hidden chats: belt-and-braces
+                            // at item creation (subscriptionPeerIds is already
+                            // filtered above).
+                            if sgHiddenPeerIds.contains(peerId.toInt64()) {
+                                continue
+                            }
                             guard let peerView = views.views[PostboxViewKey.basicPeer(peerId)] as? BasicPeerView else {
                                 continue
                             }
@@ -1609,7 +1634,9 @@ public extension TelegramEngine {
                         
                         if let localState = localState {
                             for item in localState.items {
-                                if case let .peer(peerId) = item.target, !items.contains(where: { $0.peer.id == peerId }) {
+                                // MARK: Swiftgram — hidden chats: a pending
+                                // story to a hidden peer must not create a row item.
+                                if case let .peer(peerId) = item.target, !items.contains(where: { $0.peer.id == peerId }), !sgHiddenPeerIds.contains(peerId.toInt64()) {
                                     guard let peerView = views.views[PostboxViewKey.basicPeer(peerId)] as? BasicPeerView else {
                                         continue
                                     }
@@ -1687,15 +1714,19 @@ public extension TelegramEngine {
             let basicPeerKey = PostboxViewKey.basicPeer(self.account.peerId)
             let subscriptionsKey: PostboxStorySubscriptionsKey = isHidden ? .hidden : .filtered
             let storySubscriptionsKey = PostboxViewKey.storySubscriptions(key: subscriptionsKey)
+            // MARK: Swiftgram — hidden chats: re-emit on hide/unhide (same
+            // pattern as chatList above) so preloading stops for a newly
+            // hidden peer immediately.
             return combineLatest(
                 self.account.postbox.combinedView(keys: [
                     basicPeerKey,
                     storySubscriptionsKey,
                     PostboxViewKey.storiesState(key: .subscriptions(subscriptionsKey))
                 ]),
-                preferHighQuality
+                preferHighQuality,
+                sgHiddenChatsDidChangeSignal()
             )
-            |> mapToSignal { views, preferHighQuality -> Signal<[EngineMedia.Id: StoryPreloadInfo], NoError> in
+            |> mapToSignal { views, preferHighQuality, _ -> Signal<[EngineMedia.Id: StoryPreloadInfo], NoError> in
                 guard let basicPeerView = views.views[basicPeerKey] as? BasicPeerView, let accountPeer = basicPeerView.peer else {
                     return .single([:])
                 }
@@ -1706,14 +1737,19 @@ public extension TelegramEngine {
                     return .single([:])
                 }
                 
+                // MARK: Swiftgram — hidden chats: never preload a hidden
+                // peer's story media (same filter as storySubscriptions).
+                let sgHiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: self.account.id.int64)
+                let visiblePeerIds = storySubscriptionsView.peerIds.filter { !sgHiddenPeerIds.contains($0.toInt64()) }
+
                 var additionalDataKeys: [PostboxViewKey] = []
-                additionalDataKeys.append(contentsOf: storySubscriptionsView.peerIds.map { peerId -> PostboxViewKey in
+                additionalDataKeys.append(contentsOf: visiblePeerIds.map { peerId -> PostboxViewKey in
                     return PostboxViewKey.storyItems(peerId: peerId)
                 })
-                additionalDataKeys.append(contentsOf: storySubscriptionsView.peerIds.map { peerId -> PostboxViewKey in
+                additionalDataKeys.append(contentsOf: visiblePeerIds.map { peerId -> PostboxViewKey in
                     return PostboxViewKey.storiesState(key: .peer(peerId))
                 })
-                additionalDataKeys.append(contentsOf: storySubscriptionsView.peerIds.map { peerId -> PostboxViewKey in
+                additionalDataKeys.append(contentsOf: visiblePeerIds.map { peerId -> PostboxViewKey in
                     return PostboxViewKey.basicPeer(peerId)
                 })
                 
@@ -1724,7 +1760,7 @@ public extension TelegramEngine {
                     
                     var sortedItems: [(peer: Peer, item: Stories.Item, hasUnseenOrLive: Bool, lastTimestamp: Int32)] = []
                     
-                    for peerId in storySubscriptionsView.peerIds {
+                    for peerId in visiblePeerIds {
                         guard let peerView = views.views[PostboxViewKey.basicPeer(peerId)] as? BasicPeerView else {
                             continue
                         }

@@ -42,6 +42,169 @@ import UIKit
 // passcode-gated hidden-chats list screen itself (the sole
 // `HiddenChatFilter.VisibilityContext.hiddenList` context).
 
+// MARK: - Window-hierarchy presentation (shared by reveal / hide / lock gate)
+//
+// Why this exists: the reveal gesture fires on the Settings tab
+// controller while another tab is selected. Telegram's tab bar only
+// parents the selected tab (`TabBarControllerImpl` addChild /
+// removeFromParent on switch), so at that moment the Settings
+// controller has no parent, no navigation controller, and its view is
+// in no window. Presenting from it is silently dropped: Display's
+// `ViewController.present` forwards to
+// `view.window?.rootViewController`, which is nil off-window. The same
+// drop hits any caller whose presenter is off-window or already
+// presenting — Display forwards every native presentation to the
+// window root, so the *root's* presented chain is the real one and
+// walking the caller's own `presentedViewController` sees nothing.
+//
+// `sgPresentInWindowHierarchy` therefore:
+// 1. Finds the window through the presenter's ancestry (presenter →
+//    parent / navigation / tab / presenting chain). The caller must
+//    supply a presenter that reaches a window this way —
+//    PeerInfoScreen passes the main-window controller for the reveal
+//    gesture, since the Settings controller itself cannot. This
+//    module is also linked into the NotificationService extension,
+//    so it must not use `UIApplication.shared` to go window-hunting
+//    on its own.
+// 2. Walks the window root's presented chain to the topmost modal
+//    and presents from there, descending into navigation / tab
+//    containers (never presenting from a `UINavigationController`
+//    itself: Display's subclass traps in `present`).
+// 3. Retries briefly while a presentation / dismissal is in flight
+//    (e.g. presenting setup from an alert action handler, while the
+//    alert is still dismissing), and verifies the presentation
+//    actually took — a dropped presentation retries, then reports
+//    through `onFailure` so callers can always run their completion
+//    handlers instead of hanging.
+// 4. Refuses to stack on an alert, or a second passcode prompt /
+//    setup over one already on screen (reported via `onFailure`).
+
+private enum SGWindowPresenterResolution {
+    case ready(UIViewController)
+    case retry
+    case unavailable
+}
+
+private func sgResolveWindowPresenter(from presenter: UIViewController?,
+                                      presenting viewController: UIViewController) -> SGWindowPresenterResolution {
+    var window: UIWindow?
+    var current = presenter
+    var ancestrySteps = 0
+    while let controller = current, ancestrySteps < 64 {
+        ancestrySteps += 1
+        if let candidate = controller.viewIfLoaded?.window {
+            window = candidate
+            break
+        }
+        if let candidate = controller.presentedViewController?.viewIfLoaded?.window {
+            window = candidate
+            break
+        }
+        current = controller.parent
+            ?? controller.navigationController
+            ?? controller.tabBarController
+            ?? controller.presentingViewController
+    }
+    guard let rootViewController = window?.rootViewController else {
+        return .retry
+    }
+    var top = rootViewController
+    var steps = 0
+    while steps < 64 {
+        steps += 1
+        if top.isBeingDismissed || top.isBeingPresented {
+            return .retry
+        }
+        if let presented = top.presentedViewController {
+            if presented.isBeingDismissed {
+                return .retry
+            }
+            top = presented
+            continue
+        }
+        if let navigationController = top as? UINavigationController,
+           let visible = navigationController.visibleViewController {
+            top = visible
+            continue
+        }
+        if let tabBarController = top as? UITabBarController,
+           let selected = tabBarController.selectedViewController {
+            top = selected
+            continue
+        }
+        break
+    }
+    if top === viewController || top is UIAlertController || top is UINavigationController {
+        return .unavailable
+    }
+    let presentingPasscode = viewController is HiddenChatPasscodePromptViewController
+        || viewController is HiddenChatPasscodeSetupViewController
+    let topIsPasscode = top is HiddenChatPasscodePromptViewController
+        || top is HiddenChatPasscodeSetupViewController
+    if presentingPasscode && topIsPasscode {
+        return .unavailable
+    }
+    guard top.viewIfLoaded?.window != nil else {
+        return .retry
+    }
+    return .ready(top)
+}
+
+/// Present `viewController` from the topmost controller actually in
+/// the window hierarchy reachable from `presenter` (see the block
+/// comment above). `onFailure` runs exactly once if the presentation
+/// cannot be made; it does not run on success.
+func sgPresentInWindowHierarchy(_ viewController: UIViewController,
+                                from presenter: UIViewController?,
+                                onFailure: @escaping () -> Void = {}) {
+    sgPresentInWindowHierarchy(viewController, from: presenter, attempt: 0, onFailure: onFailure)
+}
+
+private func sgPresentInWindowHierarchy(_ viewController: UIViewController,
+                                        from presenter: UIViewController?,
+                                        attempt: Int,
+                                        onFailure: @escaping () -> Void) {
+    // Bounded: ~1s of 50ms retries covers a dismissal animation.
+    let maxAttempts = 20
+    if !Thread.isMainThread {
+        DispatchQueue.main.async {
+            sgPresentInWindowHierarchy(viewController, from: presenter, attempt: attempt, onFailure: onFailure)
+        }
+        return
+    }
+    switch sgResolveWindowPresenter(from: presenter, presenting: viewController) {
+    case .unavailable:
+        onFailure()
+    case .retry:
+        guard attempt < maxAttempts else {
+            onFailure()
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            sgPresentInWindowHierarchy(viewController, from: presenter, attempt: attempt + 1, onFailure: onFailure)
+        }
+    case .ready(let topPresenter):
+        topPresenter.present(viewController, animated: true)
+        // UIKit drops some presentations silently (presenter already
+        // presenting, mid-transition, off-window). Verify on the next
+        // runloop that this one took; if not, retry / report failure
+        // instead of leaving the caller's completion hanging.
+        DispatchQueue.main.async {
+            if viewController.presentingViewController != nil
+                || viewController.viewIfLoaded?.window != nil {
+                return
+            }
+            guard attempt < maxAttempts else {
+                onFailure()
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                sgPresentInWindowHierarchy(viewController, from: presenter, attempt: attempt + 1, onFailure: onFailure)
+            }
+        }
+    }
+}
+
 /// What the hidden-chats list needs from its TelegramUI host. The module
 /// owns no peer titles, avatars, or chat-opening code — the host supplies
 /// them. Peer identity is the raw `Int64` (`PeerId.toInt64()`), per Worker 8.
@@ -79,6 +242,10 @@ public final class HiddenChatRevealHandler {
     }
 
     /// THE reveal gesture handler. Call from the Settings-tab long-press.
+    /// `presenter` must reach a window through its ancestry (see
+    /// `sgPresentInWindowHierarchy`): while another tab is selected the
+    /// Settings controller itself is in no window, so the host passes
+    /// the main-window controller instead.
     /// - If no passcode is set: offers passcode setup, then opens the list.
     /// - If a passcode is set: prompts; on success opens the list.
     /// - On cancel / wrong code: does nothing (no list, no error toast —
@@ -96,7 +263,7 @@ public final class HiddenChatRevealHandler {
                 self.presentHiddenList(from: presenter)
             }
         }
-        presenter.present(prompt, animated: true)
+        sgPresentInWindowHierarchy(prompt, from: presenter)
     }
 
     private func offerSetup(from presenter: UIViewController) {
@@ -117,10 +284,10 @@ public final class HiddenChatRevealHandler {
                     self.presentHiddenList(from: presenter)
                 }
             }
-            presenter.present(setup, animated: true)
+            sgPresentInWindowHierarchy(setup, from: presenter)
         }))
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        presenter.present(alert, animated: true)
+        sgPresentInWindowHierarchy(alert, from: presenter)
     }
 
     private func presentHiddenList(from presenter: UIViewController) {
@@ -135,7 +302,7 @@ public final class HiddenChatRevealHandler {
         )
         let navigation = UINavigationController(rootViewController: list)
         navigation.modalPresentationStyle = .formSheet
-        presenter.present(navigation, animated: true)
+        sgPresentInWindowHierarchy(navigation, from: presenter)
     }
 }
 
@@ -210,7 +377,9 @@ public enum HiddenChatHideActions {
                     completion?(false)
                 }
             }
-            presenter.present(setup, animated: true)
+            sgPresentInWindowHierarchy(setup, from: presenter) {
+                completion?(false)
+            }
             return
         }
         guard passcodeManager.hasPasscode, !passcodeManager.isSessionUnlocked else {
@@ -224,7 +393,9 @@ public enum HiddenChatHideActions {
             }
             apply()
         }
-        presenter.present(prompt, animated: true)
+        sgPresentInWindowHierarchy(prompt, from: presenter) {
+            completion?(false)
+        }
     }
 
     /// Unhide without a prompt (used by the hidden list's own swipe
@@ -318,7 +489,7 @@ public final class HiddenChatListViewController: UITableViewController {
                 return
             }
             let setup = HiddenChatPasscodeSetupViewController(manager: self.passcodeManager, mode: .change, store: self.store) { _ in }
-            self.present(setup, animated: true)
+            sgPresentInWindowHierarchy(setup, from: self)
         }))
         alert.addAction(UIAlertAction(title: "Remove Passcode", style: .destructive, handler: { [weak self] _ in
             guard let self else {
@@ -327,7 +498,7 @@ public final class HiddenChatListViewController: UITableViewController {
             self.offerRemovePasscode()
         }))
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        self.present(alert, animated: true)
+        sgPresentInWindowHierarchy(alert, from: self)
     }
 
     private func offerRemovePasscode() {
@@ -353,13 +524,13 @@ public final class HiddenChatListViewController: UITableViewController {
                 } catch {
                     let note = UIAlertController(title: "Could Not Remove", message: "The passcode session expired. Try again.", preferredStyle: .alert)
                     note.addAction(UIAlertAction(title: "OK", style: .default))
-                    self.present(note, animated: true)
+                    sgPresentInWindowHierarchy(note, from: self)
                 }
             }
-            self.present(prompt, animated: true)
+            sgPresentInWindowHierarchy(prompt, from: self)
         }))
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        self.present(alert, animated: true)
+        sgPresentInWindowHierarchy(alert, from: self)
     }
 
     // MARK: - Table

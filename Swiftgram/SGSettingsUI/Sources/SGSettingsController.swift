@@ -448,12 +448,21 @@ private func SGControllerEntries(presentationData: PresentationData, callListSet
         id.increment(1)
     }
     entries.append(.disclosure(id: id.count, section: .hidden, link: .hiddenAccounts, text: i18n("Settings.Hidden.Accounts", lang)))
-    let hiddenAccountCount = SGHiddenAccounts.shared.hiddenAccountIds.count
-    entries.append(.notice(id: id.count, section: .hidden, text: hiddenAccountCount == 0 ? i18n("Settings.Hidden.Accounts.None", lang) : i18n("Settings.Hidden.Accounts.Count", lang, "\(hiddenAccountCount)")))
-    // H5 opt-in (audit D10-06): default off — hidden chats stay out of
-    // the share/forward list unless the user explicitly allows them.
-    entries.append(.toggle(id: id.count, section: .hidden, settingName: .showHiddenChatsInShareList, value: HiddenChatFilter.showHiddenChatsInShareList(accountId: accountId), text: i18n("Settings.Hidden.ShowInShareList", lang), enabled: true))
-    entries.append(.notice(id: id.count, section: .hidden, text: i18n("Settings.Hidden.ShowInShareList.Notice", lang)))
+    // No hidden-account count notice: the exact count (or zero-vs-nonzero)
+    // must not be readable in settings without the passcode. The
+    // PIN-gated Hidden Accounts screen itself shows the list.
+    id.increment(1)
+    // H5 opt-in REMOVED (second-analyzer report): the "Show Hidden Chats
+    // in Share List" toggle was flippable here without the hidden-chats
+    // PIN, so anyone holding the unlocked phone could expose hidden chats
+    // in the share/forward list. Removal chosen over PIN-gating as the
+    // compile-safest fix; hidden chats now never appear in the share list.
+    // Force any previously stored opt-in off so an old `true` cannot keep
+    // exposing them (conditional write: no defaults churn on rebuilds).
+    if HiddenChatFilter.showHiddenChatsInShareList(accountId: accountId) {
+        HiddenChatFilter.setShowHiddenChatsInShareList(false, accountId: accountId)
+    }
+    id.increment(2)
     entries.append(.notice(id: id.count, section: .hidden, text: i18n("Settings.Hidden.Notice", lang)))
 
     return filterSGItemListUIEntrires(entries: entries, by: state.searchQuery)
@@ -706,7 +715,10 @@ public func sgSettingsController(context: AccountContext/*, focusOnItemTag: Int?
         case .proForwardHideNamesDefault:
             SGSimpleSettings.shared.proForwardHideNamesDefault = value
         case .showHiddenChatsInShareList:
-            HiddenChatFilter.setShowHiddenChatsInShareList(value, accountId: context.account.id.int64)
+            // Toggle removed (see entries above); case kept for switch
+            // exhaustiveness. Never honour a flip: force the opt-in off.
+            _ = value
+            HiddenChatFilter.setShowHiddenChatsInShareList(false, accountId: context.account.id.int64)
         }
     }, updateSliderValue: { setting, value in
         switch (setting) {

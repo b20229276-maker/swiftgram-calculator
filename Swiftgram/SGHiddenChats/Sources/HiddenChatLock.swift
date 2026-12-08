@@ -165,21 +165,11 @@ public final class HiddenChatLockManager: @unchecked Sendable {
     }
 }
 
-/// Presentation guard (deep-04 M5): walk to the topmost presented
-/// controller so a prompt is never presented from a controller that is
-/// already presenting (UIKit drops that), and refuse when a passcode
-/// prompt/setup is already on screen (double-tap must not stack two).
-private func sgPasscodePresenter(_ presenter: UIViewController) -> UIViewController? {
-    var top = presenter
-    while let presented = top.presentedViewController, !presented.isBeingDismissed {
-        top = presented
-    }
-    if top is HiddenChatPasscodePromptViewController
-        || top is HiddenChatPasscodeSetupViewController {
-        return nil
-    }
-    return top
-}
+// Presentation goes through `sgPresentInWindowHierarchy`
+// (HiddenChatReveal.swift): it resolves the topmost controller in
+// the window hierarchy, refuses to stack a second passcode
+// prompt/setup, and reports failure instead of letting UIKit
+// silently drop the presentation.
 
 // MARK: - Open gate
 
@@ -208,9 +198,6 @@ public enum HiddenChatLockGate {
             proceed()
             return
         }
-        guard let presenter = sgPasscodePresenter(presenter) else {
-            return
-        }
         if !passcodeManager.hasPasscode {
             let alert = UIAlertController(
                 title: "Locked Chat",
@@ -224,10 +211,10 @@ public enum HiddenChatLockGate {
                         proceed()
                     }
                 }
-                presenter.present(setup, animated: true)
+                sgPresentInWindowHierarchy(setup, from: presenter)
             }))
             alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-            presenter.present(alert, animated: true)
+            sgPresentInWindowHierarchy(alert, from: presenter)
             return
         }
         let prompt = HiddenChatPasscodePromptViewController(manager: passcodeManager) { result in
@@ -237,7 +224,9 @@ public enum HiddenChatLockGate {
             lockManager.markUnlockedInSession(peerIdValue: peerIdValue, accountId: accountId)
             proceed()
         }
-        presenter.present(prompt, animated: true)
+        // Fail closed: if the prompt cannot be presented, `proceed`
+        // simply never runs and the chat does not open.
+        sgPresentInWindowHierarchy(prompt, from: presenter)
     }
 }
 
@@ -312,8 +301,8 @@ public enum HiddenChatOpenGate {
     }
 
     /// Runs `proceed` immediately when nothing is blocked; otherwise
-    /// presents the hidden-chats passcode prompt from `presenter`
-    /// (walked to its topmost presented controller) and runs `proceed`
+    /// presents the hidden-chats passcode prompt from the topmost
+    /// controller in `presenter`'s window hierarchy and runs `proceed`
     /// only on authentication. Cancel / no presenter / no passcode for a
     /// hidden peer: `proceed` never runs and nothing is shown beyond
     /// the prompt itself.
@@ -370,36 +359,11 @@ public enum HiddenChatOpenGate {
                                         proceed: proceed)
             return
         }
-        // The presenter may be a navigation stack's top controller
-        // while a modal is presented by the stack itself (or a
-        // parent), so resolve the deepest presented controller
-        // reachable from any of those, preferring one in a window.
-        var topPresenter = presenter
-        var candidates: [UIViewController] = [presenter]
-        if let navigationController = presenter.navigationController {
-            candidates.append(navigationController)
-        }
-        if let parent = presenter.parent {
-            candidates.append(parent)
-        }
-        if let rootViewController = presenter.view.window?.rootViewController {
-            candidates.append(rootViewController)
-        }
-        for candidate in candidates {
-            var resolved = candidate
-            while let presented = resolved.presentedViewController, !presented.isBeingDismissed {
-                resolved = presented
-            }
-            if resolved.view.window != nil {
-                topPresenter = resolved
-                break
-            }
-            topPresenter = resolved
-        }
-        if topPresenter is HiddenChatPasscodePromptViewController
-            || topPresenter is HiddenChatPasscodeSetupViewController {
-            return
-        }
+        // The presenter may be off-window or under a modal presented
+        // by the window root; the shared resolver walks the root's
+        // presented chain to the topmost in-window controller and
+        // refuses to stack a second passcode prompt. Fail closed:
+        // on presentation failure `proceed` never runs.
         let prompt = HiddenChatPasscodePromptViewController(manager: passcodeManager) { result in
             guard result == .authenticated else {
                 return
@@ -409,7 +373,7 @@ public enum HiddenChatOpenGate {
             }
             proceed()
         }
-        topPresenter.present(prompt, animated: true)
+        sgPresentInWindowHierarchy(prompt, from: presenter)
     }
 
     public static func gateOpen(peerIdValue: Int64,
@@ -456,12 +420,8 @@ public enum HiddenChatLockActions {
             title: isLocked ? "Unlock chat" : "Lock chat",
             locks: !isLocked,
             perform: { presenter in
-                // Presentation guard (deep-04 M5), as in gateOpen. Locking
-                // (the else branch) presents nothing and stays unguarded.
-                let effectivePresenter = isLocked ? sgPasscodePresenter(presenter) : presenter
-                guard let effectivePresenter else {
-                    return
-                }
+                // Locking presents nothing; unlocking presents through
+                // the shared window-hierarchy resolver, as in gateOpen.
                 if isLocked, !passcodeManager.hasPasscode {
                     // No passcode exists: the flag must not be stuck
                     // (08-F9). Setting one up (with the account store)
@@ -471,7 +431,7 @@ public enum HiddenChatLockActions {
                             _ = lockManager.setLocked(false, peerIdValue: peerIdValue, accountId: accountId)
                         }
                     }
-                    effectivePresenter.present(setup, animated: true)
+                    sgPresentInWindowHierarchy(setup, from: presenter)
                 } else if isLocked {
                     // Removing the lock needs the passcode.
                     let prompt = HiddenChatPasscodePromptViewController(manager: passcodeManager) { result in
@@ -480,7 +440,7 @@ public enum HiddenChatLockActions {
                         }
                         _ = lockManager.setLocked(false, peerIdValue: peerIdValue, accountId: accountId)
                     }
-                    effectivePresenter.present(prompt, animated: true)
+                    sgPresentInWindowHierarchy(prompt, from: presenter)
                 } else {
                     _ = lockManager.setLocked(true, peerIdValue: peerIdValue, accountId: accountId)
                 }

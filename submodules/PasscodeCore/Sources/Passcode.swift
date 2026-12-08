@@ -117,17 +117,65 @@ final class PasscodeKeychain: PasscodeStorage {
     init(environment: PasscodeEnvironment = .shared) { self.environment = environment }
 
     func query(_ account: String) throws -> [String: Any] {
+        #if os(macOS)
+        return try self.query(account, accessGroup: nil)
+        #else
+        if account.hasPrefix("biometric.") {
+            // Biometric items live in the private (team-default) group,
+            // which does not need the app-group entitlement; unchanged.
+            return try self.query(account, accessGroup: try self.environment.privateAccessGroup())
+        }
+        return try self.query(account, accessGroup: try self.preferredSharedAccessGroup())
+        #endif
+    }
+
+    /// Base query for `account`; a nil `accessGroup` omits
+    /// `kSecAttrAccessGroup`, so the team-default group is used for
+    /// writes and every accessible group is searched for reads/deletes.
+    private func query(_ account: String, accessGroup: String?) throws -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: try self.service(account),
             kSecAttrAccount as String: account,
             kSecAttrSynchronizable as String: false
         ]
-        #if !os(macOS)
-        query[kSecAttrAccessGroup as String] = try account.hasPrefix("biometric.") ? self.environment.privateAccessGroup() : self.environment.sharedAccessGroup()
-        #endif
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
         return query
     }
+
+    #if !os(macOS)
+    /// The access group for the shared (non-biometric) credential items,
+    /// mirroring `PatternLockStore.preferredAccessGroup`: the app-group
+    /// group `group.<base bundle id>` whenever the app-group entitlement
+    /// is actually granted (tested via the container lookup, the same
+    /// test `sgAppGroupContainerURL()` uses; the group string itself
+    /// comes from the configuration, so this module needs no
+    /// SGAppGroupIdentifier dependency). Without the entitlement -- the
+    /// expected shared/free-certificate signing -- every grouped
+    /// keychain operation throws `errSecMissingEntitlement`, which made
+    /// PIN setup always fail; the main app therefore falls back to the
+    /// team-default group (nil) so the PIN, and with it the pattern
+    /// lock that requires a PIN first, stays usable. Legacy
+    /// team-default copies are migrated into the group on the first
+    /// entitled read/write (see `migrateLegacyCopy` / `write`).
+    ///
+    /// Extensions never fall back: their team-default group is a
+    /// different group that can never hold the main app's record, so a
+    /// fallback read there would silently report "no passcode" instead
+    /// of failing. They keep the stock grouped behaviour exactly.
+    private func preferredSharedAccessGroup() throws -> String? {
+        let shared = try self.environment.sharedAccessGroup()
+        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: shared) != nil {
+            return shared
+        }
+        guard self.environment.isMainApp else {
+            return shared
+        }
+        return nil
+    }
+    #endif
 
     private func service(_ account: String) throws -> String {
         let service = try account.hasPrefix("biometric.") ? self.environment.biometricKeychainService() : "org.telegram.passcode.v1"
@@ -139,19 +187,113 @@ final class PasscodeKeychain: PasscodeStorage {
     }
 
     func read(_ account: String, context: LAContext? = nil) throws -> Data? {
+        #if os(macOS)
         if let value = try self.rawRead(account, context: context) {
             return value
         }
-        #if os(macOS)
         if !account.hasPrefix("biometric."), self.environment.keychainScope == nil {
             return self.adoptGroupedItem(account)
         }
+        return nil
+        #else
+        if account.hasPrefix("biometric.") {
+            return try self.rawRead(account, context: context)
+        }
+        return try self.readShared(account, context: context)
         #endif
+    }
+
+    #if !os(macOS)
+    /// Read of a shared credential item with the PatternLockStore
+    /// fallback/migration behaviour: grouped copy first; on a miss (or a
+    /// grouped read failure in the main app) a legacy team-default copy
+    /// -- written while a previous signing lacked the app-group
+    /// entitlement -- is migrated into the group and returned even if
+    /// the migration write fails, so verification is never blocked by
+    /// it and the next read/write retries. In fallback mode
+    /// (`preferred == nil`) the team-default group is read directly and
+    /// errors propagate. Extensions keep the stock grouped read.
+    private func readShared(_ account: String, context: LAContext?) throws -> Data? {
+        let preferred = try self.preferredSharedAccessGroup()
+        guard self.environment.isMainApp else {
+            return try self.rawRead(query: try self.query(account, accessGroup: preferred), context: context)
+        }
+        do {
+            if let value = try self.rawRead(query: try self.query(account, accessGroup: preferred), context: context) {
+                return value
+            }
+        } catch {
+            guard let preferred else { throw error }
+            if let migrated = self.migrateLegacyCopy(account, into: preferred) {
+                return migrated
+            }
+            throw error
+        }
+        guard let preferred else { return nil }
+        return self.migrateLegacyCopy(account, into: preferred)
+    }
+
+    /// All copies of `account` outside `preferred` (legacy team-default
+    /// group records), as (accessGroup, data) pairs. A query without an
+    /// access group searches every group this process may access.
+    private func legacyCopies(_ account: String, excluding preferred: String) -> [(accessGroup: String, data: Data?)] {
+        guard var query = try? self.query(account, accessGroup: nil) else {
+            return []
+        }
+        query[kSecReturnAttributes as String] = true
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitAll
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let items = result as? [[String: Any]] else {
+            return []
+        }
+        return items.compactMap { item in
+            guard let group = item[kSecAttrAccessGroup as String] as? String,
+                  group != preferred else {
+                return nil
+            }
+            return (accessGroup: group, data: item[kSecValueData as String] as? Data)
+        }
+    }
+
+    /// Copies a legacy team-default record into the app-group group and
+    /// deletes the legacy copy only after the grouped copy is live.
+    /// Returns the record either way. The migration write deliberately
+    /// bypasses `write(_:account:biometric:)`: that method falls back
+    /// to the team-default group when the grouped write fails, and
+    /// deleting the legacy copy after such a fallback "success" would
+    /// remove the only copy of the credential.
+    private func migrateLegacyCopy(_ account: String, into preferred: String) -> Data? {
+        for legacy in self.legacyCopies(account, excluding: preferred) {
+            guard let data = legacy.data else { continue }
+            if (try? self.write(data, account: account, biometric: false, accessGroup: preferred)) != nil,
+               let deleteQuery = try? self.query(account, accessGroup: legacy.accessGroup) {
+                _ = SecItemDelete(deleteQuery as CFDictionary)
+            }
+            return data
+        }
         return nil
     }
 
+    /// Removes legacy copies after a grouped write succeeded, so a
+    /// stale team-default record can never resurrect (e.g. an old PIN
+    /// or a reset attempts counter) after a later re-sign.
+    private func deleteLegacyCopies(_ account: String, excluding preferred: String) {
+        for legacy in self.legacyCopies(account, excluding: preferred) {
+            if let deleteQuery = try? self.query(account, accessGroup: legacy.accessGroup) {
+                _ = SecItemDelete(deleteQuery as CFDictionary)
+            }
+        }
+    }
+    #endif
+
     private func rawRead(_ account: String, context: LAContext?) throws -> Data? {
-        var query = try self.query(account)
+        return try self.rawRead(query: try self.query(account), context: context)
+    }
+
+    private func rawRead(query baseQuery: [String: Any], context: LAContext?) throws -> Data? {
+        var query = baseQuery
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         if let context { query[kSecUseAuthenticationContext as String] = context }
@@ -184,7 +326,39 @@ final class PasscodeKeychain: PasscodeStorage {
     #endif
 
     func write(_ data: Data, account: String, biometric: Bool = false) throws {
-        let query = try self.query(account)
+        #if os(macOS)
+        try self.write(data, account: account, biometric: biometric, accessGroup: nil)
+        #else
+        if account.hasPrefix("biometric.") {
+            try self.write(data, account: account, biometric: biometric, accessGroup: try self.environment.privateAccessGroup())
+            return
+        }
+        let preferred = try self.preferredSharedAccessGroup()
+        do {
+            try self.write(data, account: account, biometric: biometric, accessGroup: preferred)
+        } catch {
+            // Graceful fallback (PatternLockStore parity): the group
+            // container is reachable but the keychain group is not
+            // honoured (errSecMissingEntitlement class) -- keep the
+            // credential usable in the team-default group rather than
+            // failing PIN setup outright. Main app only, for the same
+            // reason as in `preferredSharedAccessGroup`; a later
+            // entitled signing migrates the record into the group.
+            guard preferred != nil, self.environment.isMainApp else { throw error }
+            NSLog("[SG.Passcode] WARNING: app-group keychain write failed; falling back to team-default group")
+            try self.write(data, account: account, biometric: biometric, accessGroup: nil)
+            return
+        }
+        // The grouped copy is live; remove any legacy copies so a
+        // stale team-default record can never resurrect.
+        if let preferred, self.environment.isMainApp {
+            self.deleteLegacyCopies(account, excluding: preferred)
+        }
+        #endif
+    }
+
+    private func write(_ data: Data, account: String, biometric: Bool, accessGroup: String?) throws {
+        let query = try self.query(account, accessGroup: accessGroup)
         if !biometric {
             let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
             if status == errSecSuccess { return }
@@ -210,8 +384,39 @@ final class PasscodeKeychain: PasscodeStorage {
     }
 
     func remove(_ account: String) throws {
+        #if os(macOS)
         let status = SecItemDelete(try self.query(account) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw PasscodeError.keychain(status) }
+        #else
+        if account.hasPrefix("biometric.") {
+            let status = SecItemDelete(try self.query(account) as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else { throw PasscodeError.keychain(status) }
+            return
+        }
+        let preferred = try self.preferredSharedAccessGroup()
+        guard let preferred, self.environment.isMainApp else {
+            // Fallback mode (preferred == nil, main app): a delete
+            // without an access group removes every accessible copy.
+            // Extension: the stock grouped delete, unchanged.
+            let status = SecItemDelete(try self.query(account, accessGroup: preferred) as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else { throw PasscodeError.keychain(status) }
+            return
+        }
+        // Delete every copy (grouped + legacy) so removal cannot leave
+        // a team-default record behind to resurrect after a re-sign.
+        var groups = [preferred]
+        groups.append(contentsOf: self.legacyCopies(account, excluding: preferred).map { $0.accessGroup })
+        var firstFailure: OSStatus?
+        for group in groups {
+            let status = SecItemDelete(try self.query(account, accessGroup: group) as CFDictionary)
+            if status != errSecSuccess && status != errSecItemNotFound && firstFailure == nil {
+                firstFailure = status
+            }
+        }
+        if let firstFailure {
+            throw PasscodeError.keychain(firstFailure)
+        }
+        #endif
     }
 }
 

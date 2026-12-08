@@ -66,6 +66,13 @@ import Display
 /// by the calculator. The Telegram session stays logged in behind it; the
 /// gate only hides the UI until the code is entered.
 public final class CalculatorGateView: WindowCoveringView {
+    /// The calculator must cover everything Telegram-related, including a
+    /// PIN/pattern lock screen already showing in the top presentation
+    /// context when the app re-gates (see WindowCoveringView).
+    public override var coversTopPresentationContext: Bool {
+        return true
+    }
+
     /// Called when the secret code was entered and Telegram may be revealed.
     /// The host (AppDelegate) must clear `coveringView` to dismiss the gate.
     /// If the host cannot reveal Telegram it must call `showOpenFailed()`.

@@ -51,8 +51,15 @@ public class SGSimpleSettings {
     /// (audit 03 item 24) — while a flag that only exists in `.standard`
     /// is still honoured fail-safe.
     public static func liveGhostBool(for key: Keys) -> Bool {
-        if let groupDefaults = UserDefaults(suiteName: APP_GROUP_IDENTIFIER),
-           groupDefaults.object(forKey: key.rawValue) != nil {
+        // Route through sgAppGroupUserDefaults(): a bare suiteName lookup
+        // is non-nil even without the app-group entitlement, so reads
+        // would hit a void suite and ghost could silently read off under
+        // shared/free-cert signing. The helper returns the suite only
+        // when the group container is reachable, else .standard (where
+        // the typed properties below also write in that case). Explicit
+        // suite value still wins; otherwise .standard is consulted.
+        let groupDefaults = sgAppGroupUserDefaults()
+        if groupDefaults.object(forKey: key.rawValue) != nil {
             return groupDefaults.bool(forKey: key.rawValue)
         }
         return UserDefaults.standard.bool(forKey: key.rawValue)
@@ -668,16 +675,16 @@ public class SGSimpleSettings {
     // re-enabling Ghost Mode restores the previous sub-choices; gating code
     // must read the effective values below (master && sub), not the raw
     // sub-toggles.
-    @UserDefault(key: Keys.ghostModeEnabled.rawValue, userDefaults: UserDefaults(suiteName: APP_GROUP_IDENTIFIER) ?? .standard)
+    @UserDefault(key: Keys.ghostModeEnabled.rawValue, userDefaults: sgAppGroupUserDefaults())
     public var ghostModeEnabled: Bool
 
-    @UserDefault(key: Keys.ghostSecretlyRead.rawValue, userDefaults: UserDefaults(suiteName: APP_GROUP_IDENTIFIER) ?? .standard)
+    @UserDefault(key: Keys.ghostSecretlyRead.rawValue, userDefaults: sgAppGroupUserDefaults())
     public var ghostSecretlyRead: Bool
 
-    @UserDefault(key: Keys.ghostHideOnlineStatus.rawValue, userDefaults: UserDefaults(suiteName: APP_GROUP_IDENTIFIER) ?? .standard)
+    @UserDefault(key: Keys.ghostHideOnlineStatus.rawValue, userDefaults: sgAppGroupUserDefaults())
     public var ghostHideOnlineStatus: Bool
 
-    @UserDefault(key: Keys.ghostHideTyping.rawValue, userDefaults: UserDefaults(suiteName: APP_GROUP_IDENTIFIER) ?? .standard)
+    @UserDefault(key: Keys.ghostHideTyping.rawValue, userDefaults: sgAppGroupUserDefaults())
     public var ghostHideTyping: Bool
     
     @UserDefault(key: Keys.disableSwipeToRecordStory.rawValue)

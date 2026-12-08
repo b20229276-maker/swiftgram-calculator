@@ -386,7 +386,12 @@ workflows:
                            + str(ext_info.get('CFBundleIdentifier')))
               if any('/Watch/' in n for n in names):
                   sys.exit('IPA unexpectedly contains a Watch payload')
-          target = Path('artifacts/Swiftgram-Calculator-unsigned.ipa')
+          # Success gate: collect to a .pending name the artifact glob
+          # (artifacts/*.ipa) cannot match. Only the finalize step, after
+          # entitlements embedding succeeded, promotes it to the final
+          # .ipa name -- a failed build publishes no IPA (mirrors the
+          # GitHub workflow's success()-only upload).
+          target = Path('artifacts/Swiftgram-Calculator-unsigned.ipa.pending')
           shutil.copyfile(ipa, target)
           target.chmod(0o644)
           manifest_path = Path('artifacts/build-manifest.json')
@@ -396,7 +401,7 @@ workflows:
           # hash taken now would never match the shipped file. The
           # finalize step after entitlements computes both.
           manifest.pop('sha256', None)
-          manifest.update(ipa=target.name, app=info, status='collected',
+          manifest.update(ipa='Swiftgram-Calculator-unsigned.ipa', app=info, status='collected',
                           extensions=['BroadcastUploadExtension.appex'])
           manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
           print('Verified device IPA:', target.name)
@@ -424,7 +429,7 @@ workflows:
           # NotificationContent/Service, Intents and Widget are deliberately
           # not packaged (calculator-gate bypass surfaces / notifications off).
           REQUIRED = ['BroadcastUploadExtension']
-          ipa = Path('artifacts/Swiftgram-Calculator-unsigned.ipa')
+          ipa = Path('artifacts/Swiftgram-Calculator-unsigned.ipa.pending')
           team = __import__('os').environ.get('APPLE_TEAM_ID', '').strip() or 'XXXXXXXXXX'
           def run(args, capture=False):
               return subprocess.run(args, check=True, text=True,
@@ -494,7 +499,7 @@ workflows:
           python3 - <<'PY'
           import hashlib, json, os
           from pathlib import Path
-          ipa = Path('artifacts/Swiftgram-Calculator-unsigned.ipa')
+          ipa = Path('artifacts/Swiftgram-Calculator-unsigned.ipa.pending')
           if not ipa.is_file():
               raise SystemExit('Finalize: IPA missing after entitlements step')
           manifest_path = Path('artifacts/build-manifest.json')
@@ -507,6 +512,10 @@ workflows:
               entitlements_team='secret' if os.environ.get('APPLE_TEAM_ID', '').strip() else 'placeholder',
           )
           manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
+          # Promote only now: entitlements + manifest succeeded, so the
+          # file may take the publishable .ipa name. Any earlier failure
+          # leaves only the .pending file, which the artifact glob misses.
+          ipa.replace(Path('artifacts/Swiftgram-Calculator-unsigned.ipa'))
           print('Manifest finalized: status=success sha256=' + manifest['sha256'])
           PY
 

@@ -7993,7 +7993,27 @@ extension PeerInfoScreenImpl {
         guard let handler = self.sgHiddenChatsRevealHandler else {
             return false
         }
-        handler.handleSettingsTabLongPress(from: self)
+        // The normal reveal gesture is a long-press on the Settings tab
+        // while another tab is selected. The tab bar only parents the
+        // selected tab, so this controller then has no parent and its
+        // view is in no window — presenting from `self` is silently
+        // dropped (Display's `present` forwards to the window root,
+        // which is nil off-window). Hand the handler a presenter that
+        // is actually in the window hierarchy: `self` when Settings is
+        // on screen, otherwise the main-window controller. The handler
+        // resolves the topmost presented controller from there. If
+        // neither is available, consume the gesture silently rather
+        // than falling through to the stock account menu.
+        let presenter: UIViewController
+        if self.viewIfLoaded?.window != nil {
+            presenter = self
+        } else if let windowController = self.context.sharedContext.mainWindow?.viewController as? UIViewController,
+                  windowController.viewIfLoaded?.window != nil {
+            presenter = windowController
+        } else {
+            return true
+        }
+        handler.handleSettingsTabLongPress(from: presenter)
         return true
     }
 }

@@ -47,6 +47,7 @@ sgdeps = [
     "//Swiftgram/SGGhostTyping:SGGhostTyping",
     "//Swiftgram/SGHiddenChats:SGHiddenChats", # MARK: Swiftgram — hidden-peer call suppression (audit deep-06 D4)
     "//Swiftgram/SGHiddenAccounts:SGHiddenAccounts", # MARK: Swiftgram — hidden/muted account call suppression (audit 09-B2)
+    "//Swiftgram/SGCalculatorGate:SGCalculatorGate", # MARK: Swiftgram — generic caller identity while calculator gate is locked
 ]
 
 swift_library(
