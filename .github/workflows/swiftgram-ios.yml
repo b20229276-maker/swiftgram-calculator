@@ -511,7 +511,7 @@ jobs:
               sign(app, signed[app], work)
               for bundle, expected in signed.items():
                   out = run(['codesign', '-d', '--entitlements', '-', '--xml', str(bundle)], capture=True)
-                  got = plistlib.loads(out) if out else {}
+                  got = plistlib.loads(out.encode()) if out else {}
                   assert got.get('com.apple.security.application-groups') == [group], \
                       'App group entitlement was not embedded: ' + bundle.name
                   assert group in (got.get('keychain-access-groups') or []), \
