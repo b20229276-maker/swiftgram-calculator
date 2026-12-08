@@ -242,9 +242,13 @@ func _internal_collectStorageUsageStats(account: Account) -> Signal<AllStorageUs
             let hiddenPeerIds = HiddenChatStore.filterPeerIdSet(accountId: account.id.int64)
             if !hiddenPeerIds.isEmpty {
                 for category in Array(total.categories.keys) {
-                    total.categories[category]?.messages = total.categories[category]?.messages.filter { id, _ in
+                    guard var categoryData = total.categories[category] else {
+                        continue
+                    }
+                    categoryData.messages = categoryData.messages.filter { id, _ in
                         !hiddenPeerIds.contains(id.peerId.toInt64())
-                    } ?? [:]
+                    }
+                    total.categories[category] = categoryData
                 }
             }
 
