@@ -100,15 +100,6 @@ public final class CallKitIntegration {
         // SG: no Siri donations — donating a start-call intent lets iOS suggest
         // a specific person outside the app, which must never expose chats.
         return
-        let handle = INPersonHandle(value: "tg\(peerId.id._internalGetInt64Value())", type: .unknown)
-        let contact = INPerson(personHandle: handle, nameComponents: nil, displayName: displayTitle, image: nil, contactIdentifier: localContactId, customIdentifier: "tg\(peerId.id._internalGetInt64Value())")
-    
-        let intent = INStartCallIntent(callRecordFilter: nil, callRecordToCallBack: nil, audioRoute: .unknown, destinationType: .normal, contacts: [contact], callCapability: .audioCall)
-        
-        let interaction = INInteraction(intent: intent, response: nil)
-        interaction.direction = .outgoing
-        interaction.donate { _ in
-        }
     }
     
     public func applyVoiceChatOutputMode(outputMode: AudioSessionOutputMode) {
