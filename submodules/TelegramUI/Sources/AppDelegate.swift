@@ -2210,7 +2210,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
         guard CalculatorGate.isEnabled, !CalculatorGate.isUnlockedThisLaunch,
               let mainWindow = self.mainWindow,
               mainWindow.coveringView == nil else { return }
-        let gate = CalculatorGateView(frame: CGRect(origin: .zero, size: mainWindow.bounds.size))
+        let gate = CalculatorGateView(frame: CGRect(origin: .zero, size: mainWindowScreenBounds.size))
         gate.onUnlock = { [weak self, weak gate] in
             guard let self else { return }
             // The reveal is just clearing `coveringView`; it can only
