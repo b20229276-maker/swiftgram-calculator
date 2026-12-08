@@ -402,7 +402,7 @@ private func mappedInsertEntries(context: AccountContext, nodeInteraction: ChatL
     return entries.map { entry -> ListViewInsertItem in
         switch entry.entry {
         case .HeaderEntry:
-            return ListViewInsertItem(index: entry.index, previousIndex: entry.previousIndex, item: ChatListEmptyHeaderItem(), directionHint: entry.directionHint)
+            return ListViewInsertItem(index: entry.index, previousIndex: entry.previousIndex, item: ChatListEmptyHeaderItem(theme: presentationData.theme, showSignature: location == .chatList(groupId: .root)), directionHint: entry.directionHint)
         case let .AdditionalCategory(_, id, title, image, appearance, selected, presentationData):
             var header: ChatListSearchItemHeader?
             if case .peerType = mode {
@@ -1136,7 +1136,7 @@ private func mappedUpdateEntries(context: AccountContext, nodeInteraction: ChatL
                     hideChatListContacts(context: context)
                 } : nil), directionHint: entry.directionHint)
             case .HeaderEntry:
-                return ListViewUpdateItem(index: entry.index, previousIndex: entry.previousIndex, item: ChatListEmptyHeaderItem(), directionHint: entry.directionHint)
+                return ListViewUpdateItem(index: entry.index, previousIndex: entry.previousIndex, item: ChatListEmptyHeaderItem(theme: presentationData.theme, showSignature: location == .chatList(groupId: .root)), directionHint: entry.directionHint)
             case let .TopPeer(_, peer):
                 return ListViewUpdateItem(index: entry.index, previousIndex: entry.previousIndex, item: ContactsPeerItem(
                     presentationData: ItemListPresentationData(theme: presentationData.theme, fontSize: presentationData.fontSize, strings: presentationData.strings, nameDisplayOrder: presentationData.nameDisplayOrder, dateTimeFormat: presentationData.dateTimeFormat),
