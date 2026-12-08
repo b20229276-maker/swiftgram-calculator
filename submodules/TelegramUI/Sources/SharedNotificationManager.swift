@@ -429,21 +429,8 @@ public final class SharedNotificationManager {
         }
         self.currentNotificationCall = call
         
-        if let notificationCall = call {
-            let rawText = strings.PUSH_PHONE_CALL_REQUEST(notificationCall.peer?.displayTitle(strings: strings, displayOrder: nameOrder) ?? "").string
-            let title: String?
-            let body: String
-            if let index = rawText.firstIndex(of: "|") {
-                title = String(rawText[rawText.startIndex ..< index])
-                body = String(rawText[rawText.index(after: index)...])
-            } else {
-                title = nil
-                body = rawText
-            }
-            
-            // MARK: Swiftgram — notifications fully disabled: incoming-call local notifications are never posted.
-            // (CallKit still handles calls when integrated; this only removes the local banner/sound fallback.)
-        }
+        // MARK: Swiftgram — notifications fully disabled: incoming-call local notifications are never posted.
+        // (CallKit still handles calls when integrated; this only removes the local banner/sound fallback.)
     }
     
     private let notificationCallStateDisposable = MetaDisposable()

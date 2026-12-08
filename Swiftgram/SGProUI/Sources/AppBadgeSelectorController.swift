@@ -6,6 +6,7 @@ import SGSimpleSettings
 import Display
 import TelegramPresentationData
 import AccountContext
+import AppBundle
 
 
 struct AppBadge: Identifiable, Hashable {

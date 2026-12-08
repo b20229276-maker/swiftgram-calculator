@@ -8,6 +8,7 @@ import TelegramUIPreferences
 import AccountContext
 import SGHiddenAccounts
 import SGHiddenChats
+import LocalizedPeerData
 
 // MARK: - Hidden-accounts management screen (Worker 3 settings rows, H2)
 //
@@ -179,7 +180,7 @@ public final class SGHiddenAccountsController: UITableViewController {
         self.recordsDisposable.set((self.context.sharedContext.accountManager.accountRecords()
         |> take(1)
         |> deliverOnMainQueue).start(next: { view in
-            SGHiddenAccounts.shared.pruneStaleIds(liveAccountRecordIds: Set(view.records.map { $0.id.int64 }))
+            _ = SGHiddenAccounts.shared.pruneStaleIds(liveAccountRecordIds: Set(view.records.map { $0.id.int64 }))
         }))
         let currentAccountId = self.context.account.id.int64
         self.disposable.set((self.context.sharedContext.activeAccountContexts

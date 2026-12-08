@@ -91,7 +91,7 @@ public final class SGSettingsBackupStore: NSObject {
         let activityController = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
         if let popover = activityController.popoverPresentationController {
             popover.sourceView = sourceView ?? viewController.view
-            popover.sourceRect = (sourceView ?? viewController.view)?.bounds ?? .zero
+            popover.sourceRect = (sourceView ?? viewController.view).bounds
         }
         activityController.completionWithItemsHandler = { _, completed, _, _ in
             try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())

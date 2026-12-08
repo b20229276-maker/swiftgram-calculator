@@ -114,12 +114,13 @@ private enum PasscodeOptionsEntry: ItemListNodeEntry {
     // enrollment state; the remove row only exists while enrolled.
     case patternLock(PresentationTheme, String, String)
     case patternLockRemove(PresentationTheme, String)
+    case patternInfo(PresentationTheme, String)
 
     var section: ItemListSectionId {
         switch self {
             case .togglePasscode, .changePasscode, .settingInfo:
                 return PasscodeOptionsSection.setting.rawValue
-            case .telegramHeader, .autoLock, .touchId, .patternLock, .patternLockRemove:
+            case .telegramHeader, .autoLock, .touchId, .patternLock, .patternLockRemove, .patternInfo:
                 return PasscodeOptionsSection.options.rawValue
             case .walletHeader, .walletPasscode, .walletBiometrics, .walletInfo:
                 return PasscodeOptionsSection.wallet.rawValue
@@ -142,7 +143,8 @@ private enum PasscodeOptionsEntry: ItemListNodeEntry {
             case .walletBiometrics: return 8
             case .walletInfo: return 9
             case .patternLock: return 10
-            case .patternLockRemove: return 11
+            case .patternInfo: return 11
+            case .patternLockRemove: return 12
         }
     }
     
@@ -206,6 +208,12 @@ private enum PasscodeOptionsEntry: ItemListNodeEntry {
                 } else {
                     return false
                 }
+            case let .patternInfo(lhsTheme, lhsText):
+                if case let .patternInfo(rhsTheme, rhsText) = rhs, lhsTheme === rhsTheme, lhsText == rhsText {
+                    return true
+                } else {
+                    return false
+                }
         }
     }
     
@@ -238,6 +246,8 @@ private enum PasscodeOptionsEntry: ItemListNodeEntry {
                     arguments.changePasscode()
                 }, tag: PasscodeOptionsEntryTag.changePasscode)
             case let .settingInfo(_, text):
+                return ItemListTextItem(presentationData: presentationData, text: .plain(text), sectionId: self.section)
+            case let .patternInfo(_, text):
                 return ItemListTextItem(presentationData: presentationData, text: .plain(text), sectionId: self.section)
             case let .autoLock(_, title, value):
                 return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: title, label: value, sectionId: self.section, style: .blocks, action: {
@@ -377,7 +387,7 @@ private func passcodeOptionsControllerEntries(context: AccountContext, presentat
             // of silently reading as first-time setup.
             let patternEnrolled = PatternLockStore(scope: .appLock).enrollmentState() != .notEnrolled
             entries.append(.patternLock(presentationData.theme, i18n("Settings.PatternLock", presentationData.strings.baseLanguageCode), patternEnrolled ? i18n("Settings.PatternLock.Enrolled", presentationData.strings.baseLanguageCode) : i18n("Settings.PatternLock.NotEnrolled", presentationData.strings.baseLanguageCode)))
-            entries.append(.settingInfo(presentationData.theme, PatternLockStrings.besidesPinCode))
+            entries.append(.patternInfo(presentationData.theme, PatternLockStrings.besidesPinCode))
             if patternEnrolled {
                 entries.append(.patternLockRemove(presentationData.theme, i18n("Settings.PatternLock.Remove", presentationData.strings.baseLanguageCode)))
             }
@@ -847,7 +857,7 @@ public func passcodeOptionsController(context: AccountContext, focusOnItemTag: P
             // delegate/handler (audit H1; previously an early return
             // when the pattern screen was not top left the operation
             // open until session invalidation).
-            let dismissPattern: (Bool) -> Void = { [weak patternController] animated in
+            let dismissPattern: (Bool) -> Void = { animated in
                 sessionState.finish(operation: operation)
                 updateState()
                 refreshPatternLockRows()

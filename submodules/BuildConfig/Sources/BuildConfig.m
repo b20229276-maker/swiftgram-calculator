@@ -438,18 +438,29 @@ API_AVAILABLE(ios(10))
         // loudly rather than return an ephemeral key.
         BOOL persisted = [resultData writeToFile:filePath atomically:true];
         NSData *verifyData = persisted ? [NSData dataWithContentsOfFile:filePath] : nil;
-        if (![verifyData isEqualToData:resultData]) {
+        if (verifyData.length == 32 + 16 && ![verifyData isEqualToData:resultData]) {
+            // Another process persisted a valid key first; adopt it
+            // instead of rewriting (which would clobber its key).
+            NSLog(@"deviceSpecificEncryptionParameters: adopting key persisted by another process");
+            resultData = verifyData;
+        } else if (![verifyData isEqualToData:resultData]) {
             [[NSFileManager defaultManager] createDirectoryAtPath:rootPath withIntermediateDirectories:YES attributes:nil error:nil];
             persisted = [resultData writeToFile:filePath atomically:true];
             verifyData = persisted ? [NSData dataWithContentsOfFile:filePath] : nil;
-        }
-        if (![verifyData isEqualToData:resultData]) {
-            if (verifyData != nil && verifyData.length == 32 + 16) {
-                NSLog(@"deviceSpecificEncryptionParameters: adopting key persisted by another process");
-                resultData = verifyData;
-            } else {
-                NSLog(@"deviceSpecificEncryptionParameters: FATAL: could not persist .tempkey at %@", filePath);
-                [NSException raise:@"SGTempKeyPersistenceFailure" format:@"Could not persist database key at %@", filePath];
+            if (![verifyData isEqualToData:resultData]) {
+                if (verifyData != nil && verifyData.length == 32 + 16) {
+                    NSLog(@"deviceSpecificEncryptionParameters: adopting key persisted by another process");
+                    resultData = verifyData;
+                } else {
+                    NSLog(@"deviceSpecificEncryptionParameters: FATAL: could not persist .tempkey at %@", filePath);
+                    if (lockFd >= 0) {
+                        if (locked) {
+                            flock(lockFd, LOCK_UN);
+                        }
+                        close(lockFd);
+                    }
+                    [NSException raise:@"SGTempKeyPersistenceFailure" format:@"Could not persist database key at %@", filePath];
+                }
             }
         }
     }

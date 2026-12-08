@@ -289,17 +289,11 @@ public enum SGSettingsBackupSnapshot {
         // are account-agnostic), so union every account's hidden set.
         // Account ids parsed here are used only to construct the stores;
         // they are never exported or logged.
-        if let defaults = groupDefaults() {
-            let prefix = "sgHiddenChats."
-            for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(prefix) {
-                guard let accountId = Int64(key.dropFirst(prefix.count)) else {
-                    continue
-                }
-                let store = HiddenChatStore(accountId: accountId, cryptor: manager.cryptor)
-                for packed in store.hiddenPeerIdSet() {
-                    identifiers.insert(packed)
-                    identifiers.insert(rawPeerIdValue(fromPacked: packed))
-                }
+        for accountId in HiddenChatStore.allAccountIds() {
+            let store = HiddenChatStore(accountId: accountId, cryptor: manager.cryptor)
+            for packed in store.hiddenPeerIdSet() {
+                identifiers.insert(packed)
+                identifiers.insert(rawPeerIdValue(fromPacked: packed))
             }
         }
         return HiddenPeerFilter(identifiers: identifiers, determinable: true)
@@ -426,7 +420,7 @@ public enum SGSettingsBackupSnapshot {
     /// bad values — those are skipped and counted.
     public static func apply(_ document: SGSettingsBackupDocument, warnings: [String] = []) -> SGSettingsBackupApplyResult {
         var result = SGSettingsBackupApplyResult(warnings: warnings)
-        let byKey: [String: Entry] = Dictionary(uniqueKeysWithValues: entries.map { ($0.key, $0) })
+        let byKey: [String: Entry] = Dictionary(entries.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
 
         for (key, value) in document.settings {
             guard let entry = byKey[key] else {

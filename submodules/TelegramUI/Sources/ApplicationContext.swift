@@ -638,10 +638,9 @@ final class AuthorizedApplicationContext {
             // counter re-runs the pipeline once the secret code is entered.
             let gateUnlockCounter = Promise<Int>()
             gateUnlockCounter.set(.single(0) |> then(Signal<Int, NoError> { subscriber in
-                var count = 0
+                let count = Atomic<Int>(value: 0)
                 let observer = NotificationCenter.default.addObserver(forName: CalculatorGate.didUnlockNotification, object: nil, queue: .main, using: { _ in
-                    count += 1
-                    subscriber.putNext(count)
+                    subscriber.putNext(count.modify { $0 + 1 })
                 })
                 return ActionDisposable {
                     NotificationCenter.default.removeObserver(observer)
