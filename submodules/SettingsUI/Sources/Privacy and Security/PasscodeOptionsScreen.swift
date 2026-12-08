@@ -658,6 +658,18 @@ private final class PasscodeOptionsScreenComponent: Component {
             case .touchId:
                 section = self.telegramSection
                 itemId = "touchId"
+            case .patternLock:
+                // The pattern rows are rendered by the ItemList-based
+                // passcode controller (`PasscodeOptionsController`); this
+                // component screen does not render them yet, so focusing
+                // falls through the guard below (no crash, no-op). The
+                // cases must still be handled: the switch has to be
+                // exhaustive over `PasscodeOptionsEntryTag`.
+                section = self.passcodeSection
+                itemId = "patternLock"
+            case .patternLockRemove:
+                section = self.passcodeSection
+                itemId = "patternLockRemove"
             }
             guard let sectionView = section.view as? ListSectionComponent.View, sectionView.superview != nil,
                   let itemView = sectionView.itemView(id: itemId) as? ListActionItemComponent.View else {

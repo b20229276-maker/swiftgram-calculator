@@ -4,10 +4,12 @@ import UIKit
 /// rows, inventory §3.4 settings hub + §3.5 K1 — one hub, not two).
 ///
 /// A plain `UITableViewController`: this module deliberately does not depend
-/// on `SGItemListUI` / `AccountContext` / `TelegramCore`, so the screen can
-/// be pushed from `SGSettingsController` with a single
-/// `pushControllerImpl?(SGSettingsBackupController())` (see the patch
-/// proposal) and so the codec/store stay testable without the app stack.
+/// on `SGItemListUI` / `AccountContext` / `TelegramCore`, so the codec/store
+/// stay testable without the app stack. Because it is not a Telegram
+/// `ViewController` it cannot be pushed with `pushControllerImpl`; the
+/// settings hub presents it modally in its own `UINavigationController`
+/// (see `SGSettingsController` `.backupRestore`) and this screen adds a
+/// Done button for that case.
 ///
 /// Three actions, matching Android's `TurboSaveSetting` /
 /// `TurboRestoreSetting` / `TurboResetSetting`:
@@ -37,6 +39,23 @@ public final class SGSettingsBackupController: UITableViewController {
     public init() {
         super.init(style: .insetGrouped)
         self.title = SGSettingsBackupStrings.title
+    }
+
+    public override func viewDidLoad() {
+        super.viewDidLoad()
+        // Presented modally in its own navigation controller from
+        // `SGSettingsController` (it is a plain `UITableViewController`,
+        // not a Telegram `ViewController`, so it cannot be pushed onto the
+        // settings stack): offer a Done button to dismiss. When pushed
+        // onto an existing stack instead, the back button serves this role
+        // and no Done button is added.
+        if self.navigationController?.viewControllers.first == self, self.navigationController?.presentingViewController != nil {
+            self.navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .done, target: self, action: #selector(self.donePressed))
+        }
+    }
+
+    @objc private func donePressed() {
+        self.dismiss(animated: true)
     }
 
     @available(*, unavailable)

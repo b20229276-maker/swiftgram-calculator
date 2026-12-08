@@ -821,7 +821,16 @@ public func sgSettingsController(context: AccountContext/*, focusOnItemTag: Int?
                     strongContext.sharedContext.applicationBindings.openUrl(url)
                 })
             case .backupRestore:
-                pushControllerImpl?(SGSettingsBackupController())
+                // `SGSettingsBackupController` is a plain
+                // `UITableViewController`, not a Telegram `ViewController`,
+                // so it cannot be pushed with `pushControllerImpl` — present
+                // it modally in its own navigation controller (same pattern
+                // as the hidden-accounts screen above). The controller adds
+                // its own Done button when presented this way.
+                let backup = SGSettingsBackupController()
+                let navigation = UINavigationController(rootViewController: backup)
+                navigation.modalPresentationStyle = .formSheet
+                presentUIKitControllerImpl?(navigation)
             case .hiddenAccounts:
                 // Show is gated behind the hidden-chats passcode (W10
                 // §3.6): the management screen only opens after the
@@ -910,7 +919,13 @@ public func sgSettingsController(context: AccountContext/*, focusOnItemTag: Int?
     contentSettingsConfiguration.set(.single(nil)
     |> then(updatedContentSettingsConfiguration))
     
-    let signal = combineLatest(simplePromise.get(), /*sliderPromise.get(),*/ statePromise.get(), context.sharedContext.presentationData, sharedData, preferences, contentSettingsConfiguration.get(),
+    // Explicit annotation: without it Swift cannot infer the generic
+    // `ItemGenerationArguments` of `ItemListController(context:state:)`
+    // from the chained `combineLatest |> map` expression
+    // ("generic parameter 'ItemGenerationArguments' could not be inferred",
+    // build 9), which also cascaded into a "failed to produce diagnostic"
+    // error at the `pushControllerImpl` closure below.
+    let signal: Signal<(ItemListControllerState, (ItemListNodeState, Any)), NoError> = combineLatest(simplePromise.get(), /*sliderPromise.get(),*/ statePromise.get(), context.sharedContext.presentationData, sharedData, preferences, contentSettingsConfiguration.get(),
         context.engine.accountData.observeAvailableColorOptions(scope: .replies),
         context.engine.accountData.observeAvailableColorOptions(scope: .profile)
     )

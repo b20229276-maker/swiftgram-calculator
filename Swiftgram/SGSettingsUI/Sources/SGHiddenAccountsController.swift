@@ -4,6 +4,7 @@ import UIKit
 import SwiftSignalKit
 import TelegramCore
 import TelegramPresentationData
+import TelegramUIPreferences
 import AccountContext
 import SGHiddenAccounts
 
