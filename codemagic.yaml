@@ -51,7 +51,7 @@ workflows:
       # default change cannot silently move the toolchain. (GitHub pins
       # the versions.json Xcode 27.1 exactly; 27.2 is the Codemagic
       # image this workflow was prepared against.)
-      xcode: 27.2
+      xcode: 27.1
       groups:
         - telegram
       vars:
