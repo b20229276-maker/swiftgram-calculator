@@ -616,8 +616,7 @@ private func sendUploadedMessageContent(
                         replyTo = .inputReplyToMessage(.init(flags: replyFlags, replyToMsgId: 0, topMsgId: nil, replyToPeerId: nil, quoteText: nil, quoteEntities: nil, quoteOffset: nil, monoforumPeerId: nil, todoItemId: nil, pollOption: nil, quoteRich: nil))
                     }
                 
-                    sendMessageRequest = GhostReadGate.shouldSendMessageContentsRead() ? network.request(Api.functions.messages.sendScreenshotNotification(peer: inputPeer, replyTo: replyTo, randomId: uniqueId)) : .single(.acknowledged)
-                    |> map(NetworkRequestResult.result)
+                    sendMessageRequest = GhostReadGate.shouldSendMessageContentsRead() ? (network.request(Api.functions.messages.sendScreenshotNotification(peer: inputPeer, replyTo: replyTo, randomId: uniqueId)) |> map(NetworkRequestResult.result)) : .single(NetworkRequestResult<Api.Updates>.acknowledged)
                 case .secretMedia:
                     assertionFailure()
                     sendMessageRequest = .fail(MTRpcError(errorCode: 400, errorDescription: "internal"))
